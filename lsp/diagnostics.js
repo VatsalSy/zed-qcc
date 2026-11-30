@@ -203,23 +203,17 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         return [];
     }
     const diagnostics = [];
-    const resolvedQccPath = resolveQccPath(settings) || settings.qccPath;
-    let tempFile = null;
+    const resolvedQccPath = resolveQccPath(settings);
+    if (!resolvedQccPath) return [];
+    let tempDir = null;
     const originalPath = uriToFsPath(documentUri);
     const originalDir = path.dirname(originalPath);
     const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir);
     try {
-        // Create a temporary file with the content
-        const tempRoot = os.tmpdir();
-        const fileName = path.basename(originalPath);
-        tempFile = path.join(tempRoot, `basilisk_${Date.now()}_${fileName}`);
-        // Ensure the temp file has .c extension for qcc
-        if (!tempFile.endsWith('.c')) {
-            tempFile += '.c';
-        }
-        fs.writeFileSync(tempFile, content);
-        const tempDir = path.dirname(tempFile);
-        const tempBase = path.basename(tempFile);
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basilisk-qcc-'));
+        const tempBase = 'input.c';
+        const tempFile = path.join(tempDir, tempBase);
+        fs.writeFileSync(tempFile, content, { flag: 'wx', mode: 0o600 });
         // Build qcc command. Use the basename and run from the temp directory so
         // qcc can generate its intermediate -cpp.c file alongside the input.
         const args = [
@@ -282,7 +276,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
                 range: vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(0, 0), vscode_languageserver_1.Position.create(0, 1)),
                 severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
                 source: 'basilisk-lsp',
-                message: `qcc compiler not found at '${resolvedQccPath}'. Set basilisk.qccPath in settings.`
+                message: `qcc compiler not found at '${resolvedQccPath}'. Set BASILISK_QCC_PATH in the Zed process environment.`
             });
         }
         else if (logger) {
@@ -291,13 +285,12 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         }
     }
     finally {
-        // Clean up temp file
-        if (tempFile && fs.existsSync(tempFile)) {
+        if (tempDir) {
             try {
-                fs.unlinkSync(tempFile);
+                fs.rmSync(tempDir, { recursive: true, force: true });
             }
-            catch {
-                // Ignore cleanup errors
+            catch (error) {
+                logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
             }
         }
     }
@@ -320,9 +313,10 @@ function runCommand(command, args, options) {
         }
         let stdout = '';
         let stderr = '';
+        let timedOut = false;
         const timer = setTimeout(() => {
-            process.kill();
-            reject(new Error(`Command timed out after ${timeout}ms`));
+            timedOut = true;
+            process.kill('SIGKILL');
         }, timeout);
         process.stdout?.on('data', (data) => {
             stdout += data.toString();
@@ -336,7 +330,8 @@ function runCommand(command, args, options) {
         });
         process.on('close', (code) => {
             clearTimeout(timer);
-            resolve({ stdout, stderr, code });
+            if (timedOut) reject(new Error(`Command timed out after ${timeout}ms`));
+            else resolve({ stdout, stderr, code });
         });
     });
 }

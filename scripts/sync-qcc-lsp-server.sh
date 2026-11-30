@@ -26,16 +26,21 @@ if [[ ! -d "${SOURCE_OUT}" ]]; then
   exit 1
 fi
 
-mkdir -p "${DEST_DIR}"
-find "${DEST_DIR}" -maxdepth 1 -type f -name '*.js' -delete
-shopt -s nullglob
-js_files=("${SOURCE_OUT}"/*.js)
-shopt -u nullglob
-if [[ ${#js_files[@]} -eq 0 ]]; then
-  echo "No .js files found in ${SOURCE_OUT}" >&2
+# Stage a complete candidate first; a failed rebase leaves the live snapshot alone.
+STAGING_DIR="$(mktemp -d)"
+trap 'rm -rf "${STAGING_DIR}"' EXIT
+mkdir "${STAGING_DIR}/lsp"
+for file in basiliskDetect basiliskDocs basiliskLanguage clangdClient clangdConfig diagnostics pathUtils projectConfig server symbols; do
+  cp "${SOURCE_OUT}/${file}.js" "${STAGING_DIR}/lsp/"
+done
+if ! (cd "${STAGING_DIR}" && git apply "${SCRIPT_DIR}/zed-server-hardening.patch"); then
+  echo "Zed's local runtime hardening patch no longer applies; rebase and review it before syncing." >&2
   exit 1
 fi
-cp "${js_files[@]}" "${DEST_DIR}/"
+for file in "${STAGING_DIR}/lsp/"*.js; do
+  node --check "${file}"
+done
+cp "${STAGING_DIR}/lsp/"*.js "${DEST_DIR}/"
 
 SOURCE_COMMIT="unknown"
 if git -C "${SOURCE_REPO}" rev-parse --verify HEAD >/dev/null 2>&1; then
