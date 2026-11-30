@@ -35,82 +35,53 @@ Snapshot provenance is recorded in:
 
 - `lsp/UPSTREAM.txt`
 
-## How To Use qcc-lsp In Zed
+## Install
 
-### 1. Install this repository as a Zed dev extension
+Install from Zed's extensions interface when a build is available, or open the
+command palette and install this repository as a dev extension. If a dev
+install cannot find `lsp/server.js`, copy the committed `lsp/` directory into
+the extension's work directory. The extension normally launches the bundled
+entrypoint using Zed's Node runtime. A custom binary entry is not required.
 
-Open Zed command palette and install dev extension from this repository path:
+The default mode uses the bundled JavaScript server for Basilisk-aware
+completion, hover, symbols and lightweight validation. Syntax highlighting
+and editor queries come from the grammar, independently of the server.
+qcc and clangd are neither bundled nor started by default.
 
-```text
-/Users/vatsal/1-github/1-LSPs/basilisk-qcc
-```
+### Native tooling for trusted projects only
 
-### 2. Ensure bundled server files are available in Zed work dir
+To enable compiler diagnostics and the optional clangd integration, supply the
+absolute root of a **specific trusted project** in
+`BASILISK_QCC_TRUSTED_ROOTS` before launching Zed. Separate multiple roots with
+the operating system's PATH separator. Every folder in a multi-root workspace
+must be on this list. Start a fresh editor process after changing it.
 
-For dev installs, copy bundled server JS files into Zed extension work directory:
+Set `BASILISK` to an absolute path to a trusted Basilisk source installation.
+Place qcc and clangd on a trusted absolute PATH, or set the absolute executable
+paths in `BASILISK_QCC_PATH` and `BASILISK_CLANGD_PATH`. Set these in your local
+launch environment, not in a project file or workspace settings. The extension
+does not honor executable names, launch arguments, or environment overrides
+from worktree settings. Remove old `lsp.qcc-lsp.binary` settings when upgrading.
 
-```bash
-mkdir -p "/Users/vatsal/Library/Application Support/Zed/extensions/work/basilisk-qcc/lsp"
-rsync -a --delete lsp/ "/Users/vatsal/Library/Application Support/Zed/extensions/work/basilisk-qcc/lsp/"
-```
+In an approved project, a `.comphy-basilisk` file can still supply qcc include
+paths, but cannot select executables or clangd arguments. Keep project source,
+headers, compile databases, and locally configured tools trusted when opting
+in. This allowlist controls this extension's native tools, not Zed or other
+extensions. Do not approve a general directory that you use for untrusted
+downloads or checkouts. Reopen the worktree after adding or removing folders.
 
-### 3. Configure Zed settings (`~/.config/zed/settings.json`)
+## What is shipped
 
-Use Node + bundled server entrypoint:
+The package uses committed JavaScript modules and Zed's extension WebAssembly
+build. It does not need a vendored Basilisk compiler, a compiled clangd binary,
+or the upstream standalone CLI. An even smaller grammar-only package would
+also give up the server's Basilisk-specific completion, hover, symbols, and
+diagnostics; this package retains those features. For highlighting alone, use
+Zed's per-language `enable_language_server: false` setting for Basilisk C.
 
-```json
-{
-  "lsp": {
-    "qcc-lsp": {
-      "binary": {
-        "path": "/Users/vatsal/.nvm/versions/node/v22.16.0/bin/node",
-        "arguments": [
-          "/Users/vatsal/Library/Application Support/Zed/extensions/work/basilisk-qcc/lsp/server.js",
-          "--stdio"
-        ]
-      },
-      "settings": {
-        "qccPath": "qcc",
-        "basiliskPath": "/Users/vatsal/CMP-codes/basilisk",
-        "clangd": {
-          "mode": "proxy"
-        }
-      }
-    }
-  }
-}
-```
+When updating the bundled JavaScript snapshot, the sync script stages it and
+applies the checked-in Zed-specific hardening patch first. If a new upstream
+version already changes those files, review and rebase the local patch and
+run the runtime tests rather than accepting a raw snapshot.
 
-Server options under `lsp.qcc-lsp.settings` are forwarded to the language server as the `basilisk` section.
-
-### 4. Open Basilisk files
-
-- Open `.c` or `.h` file.
-- Confirm language is `Basilisk C` in the status bar.
-- If needed, select language manually once; `.c/.h` association is included in this extension.
-
-## Language Association
-
-The extension associates `.c` and `.h` with `Basilisk C` in extension metadata.
-
-## Troubleshooting
-
-- `qcc` not found:
-  - Set `lsp.qcc-lsp.settings.qccPath` to an explicit binary path.
-- Basilisk headers unresolved:
-  - Set `lsp.qcc-lsp.settings.basiliskPath` and/or `qcc.includePaths`.
-- `bundled qcc-lsp entrypoint not found`:
-  - Re-sync `lsp/` into `/Users/vatsal/Library/Application Support/Zed/extensions/work/basilisk-qcc/lsp/`.
-- `Connection input stream is not set`:
-  - Ensure server launch includes `--stdio`.
-- `Unknown command: --stdio`:
-  - Do not point `binary.path` to CLI `qcc-lsp`; use Node + `server.js` as shown above.
-- clangd fallback behavior:
-  - Use `lsp.qcc-lsp.settings.clangd.mode` (`proxy`, `augment`, `disabled`).
-- Project-local overrides:
-  - `.comphy-basilisk` remains supported by `qcc-lsp` itself.
-
-## Scope
-
-This revamp intentionally focuses on LSP integration and language support only.
-Compile/run helper commands are intentionally out of scope in this extension.
+Compile/run commands are out of scope for this extension.
