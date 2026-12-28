@@ -44,6 +44,7 @@ const node_1 = require("vscode-languageserver/node");
 const vscode_languageserver_textdocument_1 = require("vscode-languageserver-textdocument");
 const vscode_uri_1 = require("vscode-uri");
 const path = __importStar(require("path"));
+const { realpathSync } = require("node:fs");
 const basiliskLanguage_1 = require("./basiliskLanguage");
 const basiliskDocs_1 = require("./basiliskDocs");
 const diagnostics_1 = require("./diagnostics");
@@ -53,7 +54,7 @@ const clangdConfig_1 = require("./clangdConfig");
 const basiliskDetect_1 = require("./basiliskDetect");
 const projectConfig_1 = require("./projectConfig");
 const { resolveExecutableOnPath } = require("./pathUtils");
-const { createPolicy, openDocument, DiagnosticCache } = require("./local-policy");
+const { createPolicy, contains, openDocument, DiagnosticCache } = require("./local-policy");
 const toolPolicy = createPolicy(process.env);
 // Create connection and document manager
 const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
@@ -77,6 +78,9 @@ let nextCompletionId = 0;
 let clangdClient = null;
 let clangdRoots = new Map();
 const clangdDocuments = new Map();
+let clangdGeneration = -1;
+const deferredSaves = new Map();
+const projectAccess = new Map();
 let clangdConfigKey = null;
 const clangdDiagnostics = new Map();
 const localDiagnostics = new Map();
@@ -191,6 +195,7 @@ connection.onInitialized(async () => {
 
 function invalidateSettings() {
     documentSettings.clear();
+    projectAccess.clear();
     pendingDiagnostics.clear();
     completionContexts.clear();
     const generation = ++workspaceGeneration;
@@ -243,12 +248,14 @@ function getDocumentSettings(resource, onSave = false) {
     // A pending URI lookup binds its project at reply time. Share it
     // across restoration, except when an explicit save needs a fresh scope.
     const restoring = !onSave && currentRoot && cached?.root === null && !cached.settings;
-    if (cached && (cached.root === currentRoot || restoring)) return cached.result;
+    if (cached && !(onSave && cached.failed) && (cached.root === currentRoot || restoring)) {
+        return cached.result;
+    }
     // A document may open before the global preferences arrive. Request
     // both concurrently, then apply only explicit document overrides.
     const scoped = hasConfigurationCapability
         ? connection.workspace.getConfiguration({ scopeUri: resource, section: 'basilisk' }) : null;
-    const entry = { root: currentRoot };
+    const entry = { root: currentRoot, failed: false };
     entry.result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
         if (documentSettings.get(resource) !== entry) return null;
         // The RPC is scoped to a URI. Bind project settings to the folder
@@ -262,11 +269,15 @@ function getDocumentSettings(resource, onSave = false) {
         const inherited = Array.isArray(config?.qcc?.includePaths)
             ? { ...clientSettings, qcc: {} } : clientSettings;
         const merged = mergeSettings(mergeSettings(project, inherited), config);
+        if (!project.clangd.enabled) merged.clangd.enabled = false;
         entry.settings = resolveQccIncludePaths(merged, root || getWorkspaceRootPath() || path.dirname(filePath));
         return entry.settings;
     }, () => {
-        // A transient client error must not crash the server or start a
-        // compiler with defaults. Retry on the next settings refresh.
+        if (documentSettings.get(resource) !== entry) return null;
+        // Keep lightweight diagnostics on failure. An explicit save or
+        // settings refresh can retry once without a background retry loop.
+        entry.root = toolPolicy.rootForDocument(resource, nativeRoots());
+        entry.failed = true;
         entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
         return entry.settings;
     });
@@ -321,6 +332,7 @@ documents.onDidChangeContent(change => {
  */
 documents.onDidClose(event => {
     documentSettings.delete(event.document.uri);
+    projectAccess.delete(event.document.uri);
     for (const [id, context] of completionContexts) {
         if (context.uri === event.document.uri) completionContexts.delete(id);
     }
@@ -441,12 +453,14 @@ function applyProjectConfig(base, startDir) {
     const root = toolPolicy.rootForPath(startDir, nativeRoots());
     if (!root) return mergeSettings(base);
     const result = (0, projectConfig_1.loadProjectConfig)(startDir, '.comphy-basilisk', root);
-    if (result.error && result.path && !projectConfigWarnings.has(result.path)) {
-        projectConfigWarnings.add(result.path);
-        connection.console.warn(`Failed to parse ${result.path}: ${result.error}`);
-    }
     if (!result.config) {
-        return mergeSettings(base);
+        if (!result.path) return mergeSettings(base);
+        // Do not turn an opt-out into a launch during a partial write.
+        if (!projectConfigWarnings.has(result.path)) {
+            projectConfigWarnings.add(result.path);
+            connection.console.warn(`Cannot load ${result.path}: ${result.error || 'empty file'}. Disabling clangd.`);
+        }
+        return mergeSettings(base, { clangd: { enabled: false } });
     }
     // Projects can opt out and select a diagnostic view. They never choose
     // a binary, enable native access, or supply invocation flags.
@@ -535,14 +549,36 @@ function selectedClangdRoots() {
         const root = toolPolicy.rootForDocument(uri, roots);
         if (!root) return new Map();
         const project = applyProjectConfig(diagnostics_1.defaultSettings, root);
-        if (mergeSettings(project, clientSettings).clangd.enabled) selected.set(uri, root);
+        // Client-wide enablement cannot override a folder's opt-out.
+        if (project.clangd.enabled) selected.set(uri, root);
     }
     return selected;
 }
 
-function allowsClangdDocument(uri) {
+// A nested project may opt out even if its parent workspace uses clangd.
+// Check both the editor's directory and the actual target of a file link.
+function clangdDocumentPath(uri) {
     const root = toolPolicy.rootForDocument(uri, nativeRoots());
-    return root && Array.from(clangdRoots.values()).includes(root);
+    if (!root || !Array.from(clangdRoots.values()).includes(root)) return null;
+    try {
+        const file = vscode_uri_1.URI.parse(uri).fsPath;
+        const target = realpathSync(file);
+        if (!contains(root, target)) return null;
+        const cached = projectAccess.get(uri);
+        if (cached?.root === root && cached.target === target) return cached.enabled ? target : null;
+        const dirs = new Set([path.dirname(file), path.dirname(target)]);
+        const enabled = Array.from(dirs).every(dir =>
+            applyProjectConfig(diagnostics_1.defaultSettings, dir).clangd.enabled);
+        projectAccess.set(uri, { root, target, enabled });
+        return enabled ? target : null;
+    }
+    catch {
+        return null;
+    }
+}
+
+function allowsClangdDocument(uri) {
+    return clangdDocumentPath(uri) !== null;
 }
 
 function buildClangdConfigKey(settings, args, compileCommandsDir, roots) {
@@ -597,6 +633,7 @@ async function ensureClangd(settings, qccAvailable) {
         }
     }, args, compileCommandsDir, roots);
     if (clangdClient && clangdConfigKey === nextKey && clangdClient.isReady()) {
+        clangdGeneration = generation;
         // The file can disappear or return without an editor notification.
         // Reconcile membership, keeping already-sent versions untouched.
         for (const doc of documents.all()) forwardDocument(doc, 'refresh');
@@ -645,7 +682,10 @@ async function ensureClangd(settings, qccAvailable) {
         await client.start(initializeParams);
         if (client !== clangdClient) return;
         if (!client.isReady()) throw new Error('clangd failed to initialize');
-        if (!nativeToolsAllowed()) return stopClangd();
+        if (generation !== workspaceGeneration || request !== clangdRequest || !nativeToolsAllowed()) {
+            return stopClangd();
+        }
+        clangdGeneration = generation;
         clangdConfigKey = nextKey;
         for (const doc of documents.all()) {
             diagnosticsFor(doc.uri).refresh(doc.version);
@@ -661,6 +701,8 @@ async function ensureClangd(settings, qccAvailable) {
 async function stopClangd() {
     const client = clangdClient;
     clangdClient = null;
+    clangdGeneration = -1;
+    deferredSaves.clear();
     clangdRoots.clear();
     clangdDocuments.clear();
     completionContexts.clear();
@@ -668,16 +710,21 @@ async function stopClangd() {
     clangdDiagnostics.clear();
     if (client) await client.stop();
 }
+// A settings notification invalidates the current permission immediately.
+// Only a completed refresh can authorise replay, requests or further edits.
+function clangdReady() {
+    return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
+}
 function shouldProxyToClangd(settings, uri = null) {
     const mode = settings.clangd.mode;
     // With a partial native workspace, use the local index for workspace
-    // symbols so that a search still covers all open projects.
+    // symbols so the search includes all open buffers.
     const covered = uri ? clangdDocuments.has(uri) && allowsClangdDocument(uri)
-        : nativeRoots().every(root => clangdRoots.has(root));
+        : nativeRoots().every(root => clangdRoots.has(root)) &&
+            documents.all().every(doc => projectAccess.get(doc.uri)?.enabled !== false);
     return (nativeToolsAllowed() && covered && settings.clangd.enabled &&
         (mode === 'proxy' || mode === 'augment') &&
-        clangdClient !== null &&
-        clangdClient.isReady());
+        clangdReady());
 }
 async function collectLocalDiagnostics(uri, text, settings, trigger) {
     const diagnostics = [];
@@ -745,9 +792,22 @@ function dedupeDiagnostics(diagnostics) {
 // A buffer may become eligible only after a save. The first notification
 // for each URI on this client must contain its current full contents.
 function forwardDocument(document, trigger) {
-    if (!clangdClient?.isReady()) return;
     const { uri, languageId, version } = document;
-    if (!allowsClangdDocument(uri)) {
+    if (trigger !== 'change') projectAccess.delete(uri);
+    if (!clangdReady()) {
+        // Keep just the latest actual save for an existing native buffer.
+        // A new process gets the current text through didOpen instead.
+        if (trigger === 'save' && clangdDocuments.has(uri)) {
+            const target = clangdDocumentPath(uri);
+            if (target) deferredSaves.set(uri, { version, text: document.getText(), target });
+            else deferredSaves.delete(uri);
+        }
+        return;
+    }
+    const saved = deferredSaves.get(uri);
+    deferredSaves.delete(uri);
+    const target = clangdDocumentPath(uri);
+    if (!target) {
         forwardDidClose(document);
         return;
     }
@@ -755,18 +815,29 @@ function forwardDocument(document, trigger) {
         clangdClient.notify('textDocument/didOpen', {
             textDocument: { uri, languageId, version, text: document.getText() }
         });
-    } else if (trigger === 'save') {
-        clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
-    } else if (clangdDocuments.get(uri) !== version) {
-        clangdClient.notify('textDocument/didChange', {
-            textDocument: { uri, version },
-            contentChanges: [{ text: document.getText() }]
-        });
+        clangdDocuments.set(uri, version);
+        return;
     }
-    clangdDocuments.set(uri, version);
+    const update = (revision, text) => {
+        clangdClient.notify('textDocument/didChange', {
+            textDocument: { uri, version: revision },
+            contentChanges: [{ text }]
+        });
+        clangdDocuments.set(uri, revision);
+    };
+    const save = () => clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
+    // Replay the saved revision before any later unsaved text. Never replay
+    // it into another file if the link or workspace changed during refresh.
+    if (saved && saved.target === target) {
+        if (clangdDocuments.get(uri) !== saved.version) update(saved.version, saved.text);
+        save();
+    }
+    if (clangdDocuments.get(uri) !== version) update(version, document.getText());
+    if (trigger === 'save') save();
 }
 function forwardDidClose(document) {
     const { uri } = document;
+    deferredSaves.delete(uri);
     if (!clangdDocuments.delete(uri)) return;
     clangdDiagnostics.delete(uri);
     if (clangdClient?.isReady()) {
@@ -921,7 +992,7 @@ async function requestClangd(method, params) {
     const version = document?.version;
     // Undefined means no native answer. A successful null or empty list
     // can instead mean that clangd found no matching location.
-    if (!client?.isReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
+    if (!clangdReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
     const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
     const config = uri ? getDocumentSettings(uri) : null;
     const settings = config ? await config : globalSettings;
@@ -965,7 +1036,7 @@ connection.onCompletionResolve(async (item) => {
     const context = completionContexts.get(id);
     const client = clangdClient;
     const current = () => context && completionContexts.get(id) === context &&
-        client === clangdClient && client?.isReady() && clangdDocuments.has(context.uri) &&
+        client === clangdClient && clangdReady() && clangdDocuments.has(context.uri) &&
         documents.get(context.uri) && allowsClangdDocument(context.uri);
     if (current()) {
         try {
