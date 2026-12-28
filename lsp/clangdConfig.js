@@ -79,7 +79,7 @@ function resolveBasiliskRoot(settings, rootPath) {
     if (envPath) {
         return resolvePathSetting(envPath, rootPath);
     }
-    const qccResolved = (0, pathUtils_1.resolveExecutableOnPath)(settings.qccPath) || (0, pathUtils_1.resolveExecutableOnPath)('qcc');
+    const qccResolved = (0, pathUtils_1.resolveExecutableOnPath)(settings.qccPath ?? 'qcc');
     if (qccResolved) {
         const qccDir = path.dirname(qccResolved);
         if (path.basename(qccDir).toLowerCase() === 'bin') {

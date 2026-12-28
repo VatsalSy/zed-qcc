@@ -16,8 +16,8 @@ class ClangdClient {
     nextId = 1;
     pending = new Map();
     ready = false;
+    supportsCompletionResolve = false;
     readyPromise = null;
-    queuedNotifications = [];
     onDiagnosticsCallback = null;
     onLogCallback = null;
     constructor(config, logger) {
@@ -53,13 +53,24 @@ class ClangdClient {
                 this.onLogCallback(message);
             }
         });
-        this.process.on('exit', (code, signal) => {
+        const child = this.process;
+        const disconnected = error => {
+            if (this.process !== child) return;
             this.ready = false;
             this.process = null;
-            for (const pending of this.pending.values()) {
-                pending.reject(new Error('clangd exited'));
-            }
+            for (const pending of this.pending.values()) pending.reject(error);
             this.pending.clear();
+        };
+        child.on('error', error => {
+            this.logger.warn(`clangd process error: ${error.message}`);
+            disconnected(error);
+        });
+        child.stdin.on('error', error => {
+            if (this.process === child && child.exitCode === null) child.kill();
+            disconnected(error);
+        });
+        child.on('exit', (code, signal) => {
+            disconnected(new Error('clangd exited'));
             const reason = signal ? `signal ${signal}` : `code ${code}`;
             this.logger.warn(`clangd exited (${reason})`);
         });
@@ -71,21 +82,29 @@ class ClangdClient {
         if (!this.process) {
             return;
         }
+        const child = this.process;
+        let timer;
         try {
-            await this.request('shutdown', undefined);
+            await Promise.race([
+                this.request('shutdown', undefined),
+                new Promise(resolve => { timer = setTimeout(resolve, 2000); })
+            ]);
         }
         catch {
-            // Ignore shutdown errors.
+            // The process may already have exited.
         }
+        finally {
+            clearTimeout(timer);
+        }
+        if (this.process !== child) return;
         this.notify('exit', undefined);
-        this.process.kill();
+        child.kill();
         this.process = null;
         this.ready = false;
         for (const pending of this.pending.values()) {
             pending.reject(new Error('clangd stopped'));
         }
         this.pending.clear();
-        this.queuedNotifications = [];
     }
     async request(method, params) {
         return this.requestInternal(method, params, false);
@@ -120,7 +139,6 @@ class ClangdClient {
             params
         };
         if (!this.ready) {
-            this.queuedNotifications.push(message);
             return;
         }
         this.send(message);
@@ -140,22 +158,12 @@ class ClangdClient {
             this.logger.error(`clangd initialize failed: ${error.message}`);
             throw error;
         });
+        this.supportsCompletionResolve = result?.capabilities?.completionProvider?.resolveProvider === true;
         this.ready = true;
         this.notify('initialized', {});
-        this.flushNotifications();
         const initResult = result;
         if (initResult && initResult.serverInfo?.name) {
             this.logger.info(`clangd initialized (${initResult.serverInfo.name})`);
-        }
-    }
-    flushNotifications() {
-        if (!this.ready || !this.process) {
-            return;
-        }
-        const queued = [...this.queuedNotifications];
-        this.queuedNotifications = [];
-        for (const notification of queued) {
-            this.send(notification);
         }
     }
     handleData(chunk) {
@@ -214,7 +222,7 @@ class ClangdClient {
             case 'textDocument/publishDiagnostics': {
                 const params = notification.params;
                 if (params && this.onDiagnosticsCallback) {
-                    this.onDiagnosticsCallback(params.uri, params.diagnostics || []);
+                    this.onDiagnosticsCallback(params.uri, params.diagnostics || [], params.version);
                 }
                 break;
             }

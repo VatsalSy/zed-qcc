@@ -121,8 +121,11 @@ impl zed::Extension for BasiliskQccExtension {
     fn language_server_command(
         &mut self,
         language_server_id: &LanguageServerId,
-        _worktree: &zed::Worktree,
+        worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
+        // Zed applies binary overrides after it asks for this command.
+        let settings = LspSettings::for_worktree(SERVER_ID, worktree)?;
+        check_server_settings(&settings)?;
         self.ensure_node_dependencies(language_server_id)?;
 
         let node = zed::node_binary_path()?;
@@ -188,6 +191,17 @@ impl zed::Extension for BasiliskQccExtension {
             "basilisk": user_settings,
         })))
     }
+}
+
+fn check_server_settings(settings: &LspSettings) -> Result<()> {
+    if let Some(binary) = &settings.binary {
+        if binary.path.is_some() || binary.arguments.is_some() || binary.env.is_some() {
+            return Err(
+                "Remove lsp.qcc-lsp.binary overrides before using the bundled server".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn extract_clangd_mode(settings: Option<&Value>) -> String {
@@ -321,5 +335,23 @@ mod tests {
                 }
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn reject_binary_overrides_before_starting_the_server() {
+        assert!(check_server_settings(&LspSettings::default()).is_ok());
+        for binary in [
+            json!({"env": {"BASILISK_QCC_TRUSTED_ROOTS": "/project"}}),
+            json!({"arguments": ["--stdio"]}),
+            json!({"path": "/opt/node"}),
+        ] {
+            let settings = zed::serde_json::from_value(json!({"binary": binary})).unwrap();
+            assert!(check_server_settings(&settings).is_err());
+        }
     }
 }

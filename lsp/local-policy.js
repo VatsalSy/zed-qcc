@@ -23,6 +23,16 @@ function filePath(uri) {
     }
 }
 
+// clangd and the editor need not use the same percent-encoding.
+function openDocument(documents, uri) {
+    const exact = documents.get(uri);
+    if (exact) return exact;
+    const target = filePath(uri);
+    if (!target) return null;
+    const matches = documents.all().filter(doc => filePath(doc.uri) === target);
+    return matches.length === 1 ? matches[0] : null;
+}
+
 function contains(root, candidate) {
     const relative = path.relative(root, candidate);
     return relative !== '..' &&
@@ -38,30 +48,61 @@ function createPolicy(env) {
     // Do not fall back to a project-relative configured path.
     const executable = (value, fallback) =>
         value === undefined ? fallback : path.isAbsolute(value) ? value : '';
-    function allowsWorkspace(uris) {
-        return uris.length > 0 && uris.every(uri => {
-            const root = localDirectory(filePath(uri));
-            return root !== null && allowed.has(root);
-        });
+    function approvedRoots(uris) {
+        if (!uris.length) return null;
+        const roots = uris.map(uri => localDirectory(filePath(uri)));
+        return roots.every(root => root && allowed.has(root)) ? roots : null;
     }
-    function allowsDocument(uri, roots) {
-        if (!allowsWorkspace(roots)) return false;
-        const file = filePath(uri);
-        if (!file) return false;
+    function rootForPath(candidate, uris) {
+        const roots = approvedRoots(uris);
+        if (!roots || !candidate) return null;
         try {
-            const real = fs.realpathSync(file);
-            return roots.some(rootUri => contains(localDirectory(filePath(rootUri)), real));
+            const real = fs.realpathSync(candidate);
+            return roots.filter(root => contains(root, real))
+                .sort((a, b) => b.length - a.length)[0] || null;
         } catch {
-            return false;
+            return null;
         }
     }
+    function rootForDocument(uri, roots) {
+        return rootForPath(filePath(uri), roots);
+    }
     return {
-        allowsWorkspace,
-        allowsDocument,
+        allowsWorkspace: uris => approvedRoots(uris) !== null,
+        allowsDocument: (uri, roots) => rootForDocument(uri, roots) !== null,
+        rootForPath,
+        rootForDocument,
         installedBasilisk,
         qccPath: executable(env.BASILISK_QCC_PATH, 'qcc'),
         clangdPath: executable(env.BASILISK_CLANGD_PATH, 'clangd'),
     };
 }
 
-module.exports = { createPolicy };
+// Keep the last displayed result while clangd rebuilds. It can combine a
+// save and a later edit into one response for the newer document version.
+class DiagnosticCache {
+    visible = [];
+    latest = [];
+    revision = null;
+    requested = null;
+    waiting = false;
+
+    refresh(version) {
+        this.requested = version;
+        this.waiting = this.revision !== version;
+        this.visible = this.latest;
+    }
+
+    receive(version, diagnostics, settings, versioned = true) {
+        this.latest = diagnostics;
+        this.revision = version;
+        if (!settings.diagnosticsOnType &&
+            !(settings.diagnosticsOnSave && (this.waiting || this.requested === version))) return false;
+        // An unversioned empty notification can belong to the previous tab.
+        if (versioned || diagnostics.length) this.waiting = false;
+        this.visible = diagnostics;
+        return true;
+    }
+}
+
+module.exports = { createPolicy, contains, openDocument, DiagnosticCache };

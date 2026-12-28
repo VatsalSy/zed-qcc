@@ -139,17 +139,14 @@ function toSeverity(severity) {
     }
 }
 function resolveQccCandidates(settings) {
-    const candidates = [];
-    if (settings.qccPath) {
-        candidates.push(settings.qccPath);
+    // Only the default lookup may fall back to another installation.
+    if (settings.qccPath !== undefined && settings.qccPath !== 'qcc') {
+        return settings.qccPath && path.isAbsolute(settings.qccPath) ? [settings.qccPath] : [];
     }
+    const candidates = ['qcc'];
     const basiliskRoots = [];
     if (settings.basiliskPath) {
         basiliskRoots.push(settings.basiliskPath);
-    }
-    const envBasilisk = process.env.BASILISK;
-    if (envBasilisk && envBasilisk !== settings.basiliskPath) {
-        basiliskRoots.push(envBasilisk);
     }
     for (const root of basiliskRoots) {
         candidates.push(path.join(root, 'qcc'));
@@ -208,7 +205,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
     let tempDir = null;
     const originalPath = uriToFsPath(documentUri);
     const originalDir = path.dirname(originalPath);
-    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir);
+    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir, settings.workspaceRoot);
     try {
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basilisk-qcc-'));
         const tempBase = 'input.c';
@@ -252,14 +249,10 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         // Parse output
         const allOutput = result.stderr + result.stdout;
         const parsedDiagnostics = parseGccOutput(allOutput);
-        // Filter diagnostics to only include those for our file
-        const baseFileName = path.basename(tempFile);
+        // Compiler output uses paths relative to its staging directory.
         for (const parsed of parsedDiagnostics) {
-            // Match if the file is our temp file or the original file
-            const parsedBase = path.basename(parsed.file);
-                if (parsedBase === baseFileName ||
-                    parsedBase === path.basename(originalPath) ||
-                    parsed.file.includes(baseFileName)) {
+            const source = path.resolve(tempDir, parsed.file);
+            if (source === tempFile || source === originalPath) {
                 const diagnostic = createDiagnostic(parsed);
                 diagnostics.push(diagnostic);
                 if (diagnostics.length >= settings.maxNumberOfProblems) {
@@ -313,10 +306,13 @@ function runCommand(command, args, options) {
         }
         let stdout = '';
         let stderr = '';
-        let timedOut = false;
         const timer = setTimeout(() => {
-            timedOut = true;
-            process.kill('SIGKILL');
+            // A compiler helper can keep the pipes open after qcc exits.
+            reject(new Error(`Command timed out after ${timeout}ms`));
+            process.stdout?.destroy();
+            process.stderr?.destroy();
+            process.stdin?.destroy();
+            if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL');
         }, timeout);
         process.stdout?.on('data', (data) => {
             stdout += data.toString();
@@ -330,8 +326,7 @@ function runCommand(command, args, options) {
         });
         process.on('close', (code) => {
             clearTimeout(timer);
-            if (timedOut) reject(new Error(`Command timed out after ${timeout}ms`));
-            else resolve({ stdout, stderr, code });
+            resolve({ stdout, stderr, code });
         });
     });
 }

@@ -38,7 +38,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.findRepoRoot = findRepoRoot;
+const { contains } = require('./local-policy');
 exports.findSrcLocalDir = findSrcLocalDir;
 exports.loadProjectConfig = loadProjectConfig;
 exports.loadProjectConfigFromFile = loadProjectConfigFromFile;
@@ -72,78 +72,36 @@ function resolveConfigPath(inputPath) {
     }
     return path.resolve(process.cwd(), expanded);
 }
-function isDirectory(dirPath) {
-    try {
-        return fs.statSync(dirPath).isDirectory();
-    }
-    catch {
-        return false;
-    }
-}
-/**
- * Finds the repository root by searching upward for .git directory.
- *
- * @param startDir - Directory to start searching from
- * @returns Path to repository root, or null if not found
- */
-function findRepoRoot(startDir) {
-    let current = startDir;
-    while (true) {
-        const gitPath = path.join(current, '.git');
-        if (fs.existsSync(gitPath)) {
-            return current;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) {
-            break;
-        }
-        current = parent;
-    }
-    return null;
-}
 /**
  * Finds the src-local directory by searching upward from startDir to repo root.
  *
  * @param startDir - Directory to start searching from
  * @returns Path to src-local directory, or null if not found
  */
-function findSrcLocalDir(startDir) {
-    const repoRoot = findRepoRoot(startDir);
-    let current = startDir;
-    while (true) {
-        const candidate = path.join(current, 'src-local');
-        if (isDirectory(candidate)) {
-            return candidate;
-        }
-        if (repoRoot && current === repoRoot) {
-            break;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) {
-            break;
-        }
-        current = parent;
-    }
-    return null;
+function findSrcLocalDir(startDir, root) {
+    return findLocalEntry(startDir, 'src-local', root, true)?.target ?? null;
 }
-function findConfigPath(startDir, fileName) {
-    const repoRoot = findRepoRoot(startDir);
-    let current = startDir;
-    while (true) {
-        const candidate = path.join(current, fileName);
-        if (fs.existsSync(candidate)) {
-            return candidate;
+function findLocalEntry(startDir, name, root, directory) {
+    if (!root) return null;
+    try {
+        let current = fs.realpathSync(startDir);
+        while (true) {
+            if (!contains(root, current)) return null;
+            const candidate = path.join(current, name);
+            if (fs.existsSync(candidate)) {
+                const target = fs.realpathSync(candidate);
+                if (!contains(root, target)) return null;
+                const stat = fs.statSync(target);
+                if (directory ? stat.isDirectory() : stat.isFile()) return { target, baseDir: current };
+            }
+            if (current === root || fs.existsSync(path.join(current, '.git'))) return null;
+            const parent = path.dirname(current);
+            if (parent === current) return null;
+            current = parent;
         }
-        if (repoRoot && current === repoRoot) {
-            break;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) {
-            break;
-        }
-        current = parent;
+    } catch {
+        return null;
     }
-    return null;
 }
 /**
  * Loads project configuration by searching upward from startDir.
@@ -152,18 +110,18 @@ function findConfigPath(startDir, fileName) {
  * @param fileName - Config file name (default: .comphy-basilisk)
  * @returns Result with path, config object, and optional error
  */
-function loadProjectConfig(startDir, fileName = '.comphy-basilisk') {
-    const configPath = findConfigPath(startDir, fileName);
-    if (!configPath) {
+function loadProjectConfig(startDir, fileName = '.comphy-basilisk', root) {
+    const entry = findLocalEntry(startDir, fileName, root, false);
+    if (!entry) {
         return { path: null, config: null };
     }
+    const { target: configPath, baseDir } = entry;
     try {
         const raw = fs.readFileSync(configPath, 'utf8').trim();
         if (!raw) {
             return { path: configPath, config: null };
         }
         const parsed = JSON.parse(raw);
-        const baseDir = path.dirname(configPath);
         const resolved = resolveProjectConfig(parsed, baseDir);
         return { path: configPath, config: resolved };
     }

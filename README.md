@@ -58,17 +58,18 @@ must be on this list. Start a fresh editor process after changing it.
 
 Set `BASILISK` to an absolute path to a trusted Basilisk source installation.
 Place qcc and clangd on a trusted absolute PATH, or set the absolute executable
-paths in `BASILISK_QCC_PATH` and `BASILISK_CLANGD_PATH`. Set these in your local
-launch environment, not in a project file or workspace settings. The extension
-does not honor executable names, launch arguments, or environment overrides
-from worktree settings. Remove old `lsp.qcc-lsp.binary` settings when upgrading.
+paths in `BASILISK_QCC_PATH` and `BASILISK_CLANGD_PATH` before starting Zed.
+Remove `lsp.qcc-lsp.binary` from your user and project settings. Zed can
+replace the server command or change its environment after a worktree is
+trusted. The extension refuses to start the bundled server when it sees
+a binary override. A replacement server runs outside this extension’s policy.
 
 In an approved project, a `.comphy-basilisk` file can still supply qcc include
 paths, but cannot select executables or clangd arguments. Keep project source,
 headers, compile databases, and locally configured tools trusted when opting
 in. This allowlist controls this extension's native tools, not Zed or other
 extensions. Do not approve a general directory that you use for untrusted
-downloads or checkouts. Reopen the worktree after adding or removing folders.
+downloads or checkouts. Changing the workspace folders rechecks the list.
 
 ## What is shipped
 
