@@ -53,23 +53,55 @@ function createPolicy(env) {
         const roots = uris.map(uri => localDirectory(filePath(uri)));
         return roots.every(root => root && allowed.has(root)) ? roots : null;
     }
+    function ownerOf(real, roots) {
+        return roots.filter(root => contains(root, real))
+            .sort((a, b) => b.length - a.length)[0] || null;
+    }
     function rootForPath(candidate, uris) {
         const roots = approvedRoots(uris);
         if (!roots || !candidate) return null;
         try {
-            const real = fs.realpathSync(candidate);
-            return roots.filter(root => contains(root, real))
-                .sort((a, b) => b.length - a.length)[0] || null;
+            return ownerOf(fs.realpathSync(candidate), roots);
         } catch {
             return null;
         }
     }
+    function inspectLocation(uri, uris) {
+        const file = filePath(uri);
+        const roots = approvedRoots(uris);
+        if (!file || !roots) return null;
+        try {
+            // Resolve the parent separately: qcc includes this directory
+            // even when the final component is a link to another project.
+            const directory = fs.realpathSync(path.dirname(file));
+            const target = fs.realpathSync(file);
+            const root = ownerOf(directory, roots);
+            const targetRoot = ownerOf(target, roots);
+            if (!fs.statSync(target).isFile()) return null;
+            return { directory, target, root, targetRoot };
+        } catch {
+            return null;
+        }
+    }
+    function documentLocation(uri, roots) {
+        const entry = inspectLocation(uri, roots);
+        return entry?.root && entry.targetRoot ? entry : null;
+    }
+    // Only a known, wholly external file is outside the workspace search
+    // obligation. Missing files and links crossing the boundary stay local.
+    function isExternalDocument(uri, roots) {
+        const entry = inspectLocation(uri, roots);
+        return !!entry && !entry.root && !entry.targetRoot;
+    }
     function rootForDocument(uri, roots) {
-        return rootForPath(filePath(uri), roots);
+        return documentLocation(uri, roots)?.root ?? null;
     }
     return {
         allowsWorkspace: uris => approvedRoots(uris) !== null,
         allowsDocument: (uri, roots) => rootForDocument(uri, roots) !== null,
+        approvedRoots,
+        documentLocation,
+        isExternalDocument,
         rootForPath,
         rootForDocument,
         installedBasilisk,

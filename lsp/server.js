@@ -44,7 +44,6 @@ const node_1 = require("vscode-languageserver/node");
 const vscode_languageserver_textdocument_1 = require("vscode-languageserver-textdocument");
 const vscode_uri_1 = require("vscode-uri");
 const path = __importStar(require("path"));
-const { realpathSync } = require("node:fs");
 const basiliskLanguage_1 = require("./basiliskLanguage");
 const basiliskDocs_1 = require("./basiliskDocs");
 const diagnostics_1 = require("./diagnostics");
@@ -54,7 +53,7 @@ const clangdConfig_1 = require("./clangdConfig");
 const basiliskDetect_1 = require("./basiliskDetect");
 const projectConfig_1 = require("./projectConfig");
 const { resolveExecutableOnPath } = require("./pathUtils");
-const { createPolicy, contains, openDocument, DiagnosticCache } = require("./local-policy");
+const { createPolicy, openDocument, DiagnosticCache } = require("./local-policy");
 const toolPolicy = createPolicy(process.env);
 // Create connection and document manager
 const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
@@ -545,9 +544,10 @@ function getWorkspaceRootPath() {
 function selectedClangdRoots() {
     const roots = nativeRoots();
     const selected = new Map();
-    for (const uri of roots) {
-        const root = toolPolicy.rootForDocument(uri, roots);
-        if (!root) return new Map();
+    const approved = toolPolicy.approvedRoots(roots);
+    if (!approved) return selected;
+    for (const [index, uri] of roots.entries()) {
+        const root = approved[index];
         const project = applyProjectConfig(diagnostics_1.defaultSettings, root);
         // Client-wide enablement cannot override a folder's opt-out.
         if (project.clangd.enabled) selected.set(uri, root);
@@ -555,30 +555,30 @@ function selectedClangdRoots() {
     return selected;
 }
 
-// A nested project may opt out even if its parent workspace uses clangd.
-// Check both the editor's directory and the actual target of a file link.
-function clangdDocumentPath(uri) {
-    const root = toolPolicy.rootForDocument(uri, nativeRoots());
-    if (!root || !Array.from(clangdRoots.values()).includes(root)) return null;
-    try {
-        const file = vscode_uri_1.URI.parse(uri).fsPath;
-        const target = realpathSync(file);
-        if (!contains(root, target)) return null;
-        const cached = projectAccess.get(uri);
-        if (cached?.root === root && cached.target === target) return cached.enabled ? target : null;
-        const dirs = new Set([path.dirname(file), path.dirname(target)]);
-        const enabled = Array.from(dirs).every(dir =>
-            applyProjectConfig(diagnostics_1.defaultSettings, dir).clangd.enabled);
-        projectAccess.set(uri, { root, target, enabled });
-        return enabled ? target : null;
-    }
-    catch {
-        return null;
-    }
+function sameLocation(left, right) {
+    return left && right && left.target === right.target && left.directory === right.directory &&
+        left.root === right.root && left.targetRoot === right.targetRoot;
 }
 
-function allowsClangdDocument(uri) {
-    return clangdDocumentPath(uri) !== null;
+// Directory links follow the physical project. For a file link, both
+// physical projects must be selected and each directory must allow forwarding.
+function clangdLocation(uri) {
+    const location = toolPolicy.documentLocation(uri, nativeRoots());
+    if (!location) return null;
+    const selected = new Set(clangdRoots.values());
+    if (!selected.has(location.root) || !selected.has(location.targetRoot)) return null;
+    const cached = projectAccess.get(uri);
+    if (sameLocation(cached?.location, location)) return cached.enabled ? location : null;
+    const dirs = new Set([location.directory, path.dirname(location.target)]);
+    const enabled = Array.from(dirs).every(dir =>
+        applyProjectConfig(diagnostics_1.defaultSettings, dir).clangd.enabled);
+    projectAccess.set(uri, { location, enabled });
+    return enabled ? location : null;
+}
+
+function syncedWithClangd(doc) {
+    const sent = clangdDocuments.get(doc.uri);
+    return sent && sent.version === doc.version && sameLocation(sent.location, clangdLocation(doc.uri));
 }
 
 function buildClangdConfigKey(settings, args, compileCommandsDir, roots) {
@@ -652,10 +652,11 @@ async function ensureClangd(settings, qccAvailable) {
     clangdRoots = roots;
     client.onDiagnostics((reportedUri, diagnostics, version) => {
         const doc = openDocument(documents, reportedUri);
-        if (!doc || client !== clangdClient || !clangdDocuments.has(doc.uri)) return;
+        // A refresh can suspend forwarding while the editor keeps changing.
+        // An unversioned report cannot describe text we have not sent.
+        if (!doc || client !== clangdClient || !syncedWithClangd(doc)) return;
         const uri = doc.uri;
         const revision = doc.version;
-        if (!allowsClangdDocument(uri)) return;
         if (Number.isInteger(version) && version !== revision) return;
         const normalized = diagnostics.map((diagnostic) => ({
             ...diagnostic,
@@ -671,7 +672,7 @@ async function ensureClangd(settings, qccAvailable) {
             documents.get(uri) === doc && doc.version === revision &&
             clangdDiagnostics.get(uri) === cache && cache.latest === report;
         void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
-            if (!settings || !relevant() || !currentSettings(uri, request) || !allowsClangdDocument(uri)) return;
+            if (!settings || !relevant() || !currentSettings(uri, request) || !syncedWithClangd(doc)) return;
             if (cache.show(report, settings)) publishDiagnostics(uri, settings);
         });
     });
@@ -715,16 +716,21 @@ async function stopClangd() {
 function clangdReady() {
     return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
 }
+function coversWorkspace() {
+    const roots = nativeRoots();
+    if (!roots.every(root => clangdRoots.has(root))) return false;
+    // A system header opened outside the project need not be sent to
+    // clangd. An unsaved or excluded project buffer needs the local index.
+    return documents.all().every(doc => syncedWithClangd(doc) || toolPolicy.isExternalDocument(doc.uri, roots));
+}
+
 function shouldProxyToClangd(settings, uri = null) {
     const mode = settings.clangd.mode;
-    // With a partial native workspace, use the local index for workspace
-    // symbols so the search includes all open buffers.
-    const covered = uri ? clangdDocuments.has(uri) && allowsClangdDocument(uri)
-        : nativeRoots().every(root => clangdRoots.has(root)) &&
-            documents.all().every(doc => projectAccess.get(doc.uri)?.enabled !== false);
-    return (nativeToolsAllowed() && covered && settings.clangd.enabled &&
-        (mode === 'proxy' || mode === 'augment') &&
-        clangdReady());
+    if (!clangdReady() || !nativeToolsAllowed() || !settings.clangd.enabled ||
+        (mode !== 'proxy' && mode !== 'augment')) return false;
+    if (!uri) return coversWorkspace();
+    const doc = documents.get(uri);
+    return doc && syncedWithClangd(doc);
 }
 async function collectLocalDiagnostics(uri, text, settings, trigger) {
     const diagnostics = [];
@@ -798,24 +804,23 @@ function forwardDocument(document, trigger) {
         // Keep just the latest actual save for an existing native buffer.
         // A new process gets the current text through didOpen instead.
         if (trigger === 'save' && clangdDocuments.has(uri)) {
-            const target = clangdDocumentPath(uri);
-            if (target) deferredSaves.set(uri, { version, text: document.getText(), target });
+            const location = clangdLocation(uri);
+            if (location) deferredSaves.set(uri, { version, text: document.getText(), location });
             else deferredSaves.delete(uri);
         }
         return;
     }
     const saved = deferredSaves.get(uri);
     deferredSaves.delete(uri);
-    const target = clangdDocumentPath(uri);
-    if (!target) {
-        forwardDidClose(document);
-        return;
-    }
+    const location = clangdLocation(uri);
+    const prior = clangdDocuments.get(uri);
+    if (prior && !sameLocation(prior.location, location)) forwardDidClose(document);
+    if (!location) return;
     if (!clangdDocuments.has(uri)) {
         clangdClient.notify('textDocument/didOpen', {
             textDocument: { uri, languageId, version, text: document.getText() }
         });
-        clangdDocuments.set(uri, version);
+        clangdDocuments.set(uri, { version, location });
         return;
     }
     const update = (revision, text) => {
@@ -823,16 +828,16 @@ function forwardDocument(document, trigger) {
             textDocument: { uri, version: revision },
             contentChanges: [{ text }]
         });
-        clangdDocuments.set(uri, revision);
+        clangdDocuments.set(uri, { version: revision, location });
     };
     const save = () => clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
     // Replay the saved revision before any later unsaved text. Never replay
     // it into another file if the link or workspace changed during refresh.
-    if (saved && saved.target === target) {
-        if (clangdDocuments.get(uri) !== saved.version) update(saved.version, saved.text);
+    if (saved && sameLocation(saved.location, location)) {
+        if (clangdDocuments.get(uri).version !== saved.version) update(saved.version, saved.text);
         save();
     }
-    if (clangdDocuments.get(uri) !== version) update(version, document.getText());
+    if (clangdDocuments.get(uri).version !== version) update(version, document.getText());
     if (trigger === 'save') save();
 }
 function forwardDidClose(document) {
@@ -878,11 +883,14 @@ function normalizeCompletionResult(result) {
 }
 function mergeCompletionResults(clangdResult, basiliskItems, uri) {
     const clangdList = normalizeCompletionResult(clangdResult);
+    const document = documents.get(uri);
+    const origin = { uri, document, version: document?.version, client: clangdClient,
+        sent: clangdDocuments.get(uri), scope: documentSettings.get(uri) };
     const taggedClangd = clangdList.items.map(item => {
-        if (!clangdClient.supportsCompletionResolve) return item;
+        if (!origin.client?.supportsCompletionResolve) return item;
         const id = ++nextCompletionId;
         // Keep the origin and the original opaque clangd data server-side.
-        completionContexts.set(id, { uri, item });
+        completionContexts.set(id, { ...origin, item });
         if (completionContexts.size > 2048) completionContexts.delete(completionContexts.keys().next().value);
         return { ...item, data: { _basiliskCompletion: id } };
     });
@@ -993,6 +1001,7 @@ async function requestClangd(method, params) {
     // Undefined means no native answer. A successful null or empty list
     // can instead mean that clangd found no matching location.
     if (!clangdReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
+    const sent = uri && clangdDocuments.get(uri);
     const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
     const config = uri ? getDocumentSettings(uri) : null;
     const settings = config ? await config : globalSettings;
@@ -1005,7 +1014,7 @@ async function requestClangd(method, params) {
         }
         // A first save can replace the scoped settings without incrementing
         // the text version. Check the same promise on both sides of the RPC.
-        if (uri && (!requestedRoot || documentSettings.get(uri)?.root !== requestedRoot ||
+        if (uri && (!requestedRoot || clangdDocuments.get(uri) !== sent || documentSettings.get(uri)?.root !== requestedRoot ||
             !currentSettings(uri, config))) return false;
         return client === clangdClient && shouldProxyToClangd(settings, uri);
     };
@@ -1035,9 +1044,14 @@ connection.onCompletionResolve(async (item) => {
     const id = item.data?._basiliskCompletion;
     const context = completionContexts.get(id);
     const client = clangdClient;
-    const current = () => context && completionContexts.get(id) === context &&
-        client === clangdClient && clangdReady() && clangdDocuments.has(context.uri) &&
-        documents.get(context.uri) && allowsClangdDocument(context.uri);
+    const current = () => {
+        if (!context || completionContexts.get(id) !== context || !context.scope?.settings) return false;
+        const { uri, document, version, sent, scope } = context;
+        return client === context.client && client === clangdClient &&
+            document && documents.get(uri) === document && document.version === version &&
+            clangdDocuments.get(uri) === sent && documentSettings.get(uri) === scope &&
+            currentSettings(uri, scope.result) && shouldProxyToClangd(scope.settings, uri);
+    };
     if (current()) {
         try {
             const clangdResolved = await client.request('completionItem/resolve', context.item);
@@ -1138,14 +1152,27 @@ connection.onDocumentSymbol(async (params) => {
  */
 connection.onWorkspaceSymbol(async (params) => {
     const result = await requestClangd('workspace/symbol', params);
-    if (Array.isArray(result) && result.length) return result;
-    const symbols = symbolIndex.findSymbols(params.query);
-    return symbols.map(s => ({
+    const native = Array.isArray(result) ? result : [];
+    const roots = nativeRoots();
+    const external = new Set();
+    if (native.length) {
+        for (const doc of documents.all()) {
+            if (toolPolicy.isExternalDocument(doc.uri, roots)) external.add(doc.uri);
+        }
+        if (!external.size) return native;
+    }
+    // Supplement native project results with matches from open external
+    // files locally, without sending those files to the native process.
+    const key = symbol => JSON.stringify([symbol.name, symbol.location?.uri, symbol.location?.range?.start?.line]);
+    const existing = new Set(native.map(key));
+    const matches = symbolIndex.findSymbols(params.query)
+        .filter(s => !native.length || (external.has(s.location.uri) && !existing.has(key(s))));
+    return native.concat(matches.map(s => ({
         name: s.name,
         kind: s.kind,
         location: s.location,
         containerName: s.containerName
-    }));
+    })));
 });
 /**
  * Semantic tokens handler

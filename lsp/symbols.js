@@ -91,7 +91,9 @@ function extractSymbols(document) {
     let currentContainer = null;
     let inBlockComment = false;
     for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-        const line = lines[lineNum];
+        let line = lines[lineNum];
+        // Mask block comments for all declarations without moving UTF-16 columns.
+        const code = inBlockComment || line.includes('/*') ? line.split('') : null;
         // Update brace depth, ignoring braces inside strings and comments
         let inString = false;
         let inChar = false;
@@ -118,6 +120,7 @@ function extractSymbols(document) {
                 }
                 if (char === '/' && nextChar === '*') {
                     inBlockComment = true;
+                    code[i] = code[i + 1] = ' ';
                     i++; // skip next char
                     continue;
                 }
@@ -125,11 +128,13 @@ function extractSymbols(document) {
             // Check for block comment end
             if (inBlockComment && char === '*' && nextChar === '/') {
                 inBlockComment = false;
+                code[i] = code[i + 1] = ' ';
                 i++; // skip next char
                 continue;
             }
             // Skip if in any comment
             if (inLineComment || inBlockComment) {
+                if (inBlockComment) code[i] = ' ';
                 continue;
             }
             // Handle string delimiters
@@ -155,6 +160,7 @@ function extractSymbols(document) {
                 }
             }
         }
+        if (code) line = code.join('');
         // Extract events
         const eventMatch = /^(\s*event\s+)(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
         if (eventMatch) {

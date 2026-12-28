@@ -48,6 +48,32 @@ test('only exact opted-in roots and contained local documents can use native too
     }
 });
 
+function documentLinks(f) {
+    const internal = path.join(f.root, 'internal.c');
+    const inward = path.join(f.sibling, 'inward.c');
+    const outward = path.join(f.root, 'outward.c');
+    const project = path.join(f.tmp, 'project-alias');
+    const outside = path.join(f.root, 'outside');
+    fs.symlinkSync(f.document, internal);
+    fs.symlinkSync(f.document, inward);
+    fs.symlinkSync(f.other, outward);
+    fs.symlinkSync(f.root, project, 'dir');
+    fs.symlinkSync(f.sibling, outside, 'dir');
+    return {
+        allowed: [internal, path.join(project, 'drop.c')],
+        denied: [inward, outward, path.join(outside, 'other.c')]
+    };
+}
+
+test('file links require both directories while directory links follow their target', t => {
+    if (process.platform === 'win32') return t.skip('symlink privileges');
+    const f = fixture(t);
+    const { allowed, denied } = documentLinks(f);
+    const policy = createPolicy({ BASILISK_QCC_TRUSTED_ROOTS: f.root });
+    const admitted = file => policy.allowsDocument(f.uri(file), [f.uri(f.root)]);
+    assert.deepEqual([...allowed, ...denied].filter(admitted), allowed);
+});
+
 test('local executable overrides must be absolute', () => {
     const policy = createPolicy({ BASILISK_QCC_PATH: 'bin/qcc', BASILISK_CLANGD_PATH: './clangd' });
     assert.equal(policy.qccPath, '');
@@ -104,6 +130,12 @@ function makeClient(t, env, {
 test('stdio server retains local features without starting a native tool', { timeout: 10000 }, async t => {
     const f = fixture(t);
     const { BASILISK_QCC_TRUSTED_ROOTS: ignored, BASILISK: ignoredBasilisk, ...env } = process.env;
+    const native = path.join(f.tmp, 'native');
+    if (process.platform !== 'win32') {
+        fs.writeFileSync(native, '#!/bin/sh\necho called >> "$0.calls"\nexit 1\n', { mode: 0o700 });
+        env.BASILISK_QCC_PATH = native;
+        env.BASILISK_CLANGD_PATH = native;
+    }
     const lsp = makeClient(t, env);
     lsp.send({ id: 1, method: 'initialize', params: {
         rootUri: f.uri(f.root), capabilities: { workspace: { workspaceFolders: true } },
@@ -125,6 +157,7 @@ test('stdio server retains local features without starting a native tool', { tim
     await lsp.receive(m => m.id === 3);
     lsp.send({ method: 'exit', params: null });
     assert.deepEqual(await once(lsp.proc, 'exit'), [0, null]);
+    assert.equal(fs.existsSync(native + '.calls'), false);
 });
 
 test('diagnostics stage only a private source copy and remove all scratch files', t => {
@@ -783,7 +816,7 @@ echo 'input.c:1:1: warning: compiled' >&2
 });
 
 async function navigationClient(t, {
-    holdReferences = false, deferScopedConfiguration = false, immediateHover = false,
+    holdReferences = false, deferScopedConfiguration = false, immediateHover = false, unversioned = false,
     qcc = '', f = fixture(t), configuration, roots = [f.root]
 } = {}) {
     const clangd = path.join(f.tmp, 'clangd');
@@ -800,10 +833,12 @@ const log = message => send({ method: 'window/logMessage', params: { type: 3, me
 const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } };
 const location = { uri: ${JSON.stringify(f.uri(path.join(f.root, 'native_only.h')))}, range };
 const pending = [];
+let token = 0;
 reader.listen(async ({ id, method, params }) => {
     if (method === 'initialize') {
         await log('native folders ' + JSON.stringify([params.rootUri, params.workspaceFolders?.map(f => f.uri)]));
-        return send({ id, result: { capabilities: {}, serverInfo: { name: 'navigation' } } });
+        const capabilities = { completionProvider: { resolveProvider: true } };
+        return send({ id, result: { capabilities, serverInfo: { name: 'navigation' } } });
     }
     if (method === 'exit') process.exit(0);
     if (method === 'textDocument/didChange' || method === 'textDocument/didSave') {
@@ -819,6 +854,19 @@ reader.listen(async ({ id, method, params }) => {
     if (method === 'textDocument/didOpen') {
         const { uri, version } = params.textDocument;
         await log('native open ' + uri);
+        if (${unversioned}) {
+            const fs = require('node:fs');
+            for (const message of ['late v1', 'fresh v2']) {
+                const gate = ${JSON.stringify(path.join(f.tmp, 'release-'))} + message;
+                fs.watchFile(gate, { interval: 10, persistent: false }, async stat => {
+                    if (!stat.nlink) return;
+                    fs.unwatchFile(gate);
+                    await send({ method: 'textDocument/publishDiagnostics',
+                        params: { uri, diagnostics: [{ range, message }] } });
+                    await log(message + ' sent');
+                });
+            }
+        }
         await send({ method: 'textDocument/publishDiagnostics', params: { uri, version, diagnostics: [
             { range, message: 'unknown type name event' }, { range, message: 'ordinary warning' }
         ] } });
@@ -826,6 +874,24 @@ reader.listen(async ({ id, method, params }) => {
     }
     if (method === 'textDocument/didChange') return log('navigation edit');
     if (id === undefined) return;
+    if (method === 'textDocument/completion') {
+        return send({ id, result: [{ label: 'native_fixture', data: ++token }] });
+    }
+    if (method === 'completionItem/resolve') {
+        const response = { id, result: { ...params, detail: 'resolved ' + params.data } };
+        if (params.data === 2) {
+            const fs = require('node:fs');
+            const watcher = fs.watch(__dirname, { persistent: false }, async () => {
+                if (!fs.existsSync(__filename + '.release')) return;
+                watcher.close();
+                await send(response);
+                await log('released resolve 2');
+            });
+            return log('resolve 2');
+        }
+        await log('resolve ' + params.data);
+        return send(response);
+    }
     if (!${holdReferences} && method === 'textDocument/references' && params.context.includeDeclaration === false) {
         await log('empty native references');
         return send({ id, result: [] });
@@ -1496,6 +1562,23 @@ test('a nested clangd opt-out keeps its buffer local and its sibling native', { 
 test('a file link cannot bypass a nested clangd opt-out', { timeout: 10000 },
     t => checkNestedOptOut(t, true));
 
+test('clangd receives only links admitted by both file and directory checks', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client } = await navigationClient(t);
+    const { allowed, denied } = documentLinks(f);
+    for (const file of [...denied, ...allowed]) {
+        const uri = f.uri(file);
+        client.send({ method: 'textDocument/didOpen', params: {
+            textDocument: { uri, version: 1, languageId: 'c', text: fs.readFileSync(file, 'utf8') }
+        } });
+        await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+    }
+    // The final allowed open drains earlier notifications on the native stream.
+    await client.receive(m => m.params?.message === 'native open ' + f.uri(allowed.at(-1)));
+    const opened = client.received.map(m => m.params?.message).filter(s => s?.startsWith('native open '));
+    assert.deepEqual(opened, allowed.map(file => 'native open ' + f.uri(file)));
+});
+
 test('a hover cannot cache client defaults for a file that vanished before settings arrived', { timeout: 10000 }, async t => {
     if (process.platform === 'win32') return t.skip('POSIX fixture');
     const { f, client, open } = await navigationClient(t, {
@@ -1888,3 +1971,271 @@ for (const editAgain of [false, true]) {
         assert.deepEqual(edits(), editAgain ? [saved, save, change(3)] : [saved, save]);
     });
 }
+
+test('completion resolution respects replaced settings on the same document version', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client, open } = await navigationClient(t, { deferScopedConfiguration: true, immediateHover: true });
+    const text = 'event init (t = 0) { }\n';
+    const textDocument = open(text);
+    const params = { textDocument, position: { line: 0, character: 7 } };
+    const request = (id, method, params) => {
+        client.send({ id, method, params });
+        return client.receive(m => m.id === id && !m.method);
+    };
+    const configure = async (offset, enabled) => {
+        const scoped = await client.receive((m, i) => i >= offset && m.method === 'workspace/configuration' &&
+            m.params.items[0].scopeUri === textDocument.uri);
+        client.send({ id: scoped.id, result: [{ clangd: { enabled } }] });
+    };
+    const complete = async id => {
+        const reply = await request(id, 'textDocument/completion', params);
+        const item = reply.result.items.find(item => item.label === 'native_fixture');
+        assert.ok(item?.data?._basiliskCompletion);
+        return item;
+    };
+    const resolve = (id, item) => request(id, 'completionItem/resolve', item);
+    // Only hovers replace the scope. No save, edit, close or workspace refresh.
+    const restore = async (id, enabled) => {
+        for (const present of [false, true]) {
+            if (present) fs.writeFileSync(f.document, text);
+            else fs.unlinkSync(f.document);
+            const offset = client.received.length;
+            const hover = request(id++, 'textDocument/hover', params);
+            await configure(offset, present && enabled);
+            assert.equal(JSON.stringify((await hover).result).includes('native_only'), present && enabled);
+        }
+    };
+    await configure(0, true);
+    assert.equal((await resolve(11, await complete(10))).result.detail, 'resolved 1');
+    const pending = resolve(13, await complete(12));
+    await client.receive(m => m.params?.message === 'resolve 2');
+    const old = await complete(14);
+    await restore(15, false);
+    fs.writeFileSync(path.join(f.tmp, 'clangd.cjs.release'), '');
+    await client.receive(m => m.params?.message === 'released resolve 2');
+    const delayed = await pending;
+    const disabled = await resolve(17, old);
+    await restore(18, true);
+    const replay = await resolve(20, old);
+    assert.equal((await resolve(22, await complete(21))).result.detail, 'resolved 4');
+    const calls = client.received.map(m => m.params?.message).filter(s => s?.startsWith('resolve '));
+    const stale = [delayed, disabled, replay].map(m => {
+        if (m.error) assert.equal(m.error.code, require('vscode-languageserver/node').LSPErrorCodes.ContentModified);
+        return m.result?.detail ?? null;
+    });
+    assert.deepEqual({ calls, stale }, { calls: ['resolve 1', 'resolve 2', 'resolve 4'], stale: [null, null, null] });
+});
+
+test('unversioned clangd reports cannot cross a withheld edit', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const configuration = { clangd: { mode: 'augment' } };
+    const { f, client, open, edits } = await navigationClient(t, { configuration, unversioned: true });
+    const { uri } = open('int old;\n');
+    const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+    const contains = message => m => published(m) && m.params.diagnostics.some(d => d.message === message);
+    await client.receive(contains('ordinary warning'));
+    client.deferGlobal();
+    const before = client.received.length;
+    client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 2 }] } });
+    const reload = await client.receive((m, i) => i >= before && m.method === 'workspace/configuration' &&
+        !m.params.items[0].scopeUri);
+    client.send({ method: 'textDocument/didChange', params: {
+        textDocument: { uri, version: 2 }, contentChanges: [{ text: 'scalar edited;\n' }]
+    } });
+    // The editor has processed v2, but the native process still sees only v1.
+    client.send({ id: 10, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+    await client.receive(m => m.id === 10 && !m.method);
+    fs.writeFileSync(path.join(f.tmp, 'release-late v1'), '');
+    await client.receive(m => m.params?.message === 'late v1 sent');
+    assert.deepEqual(edits(), []);
+    client.send({ id: reload.id, result: [configuration] });
+    await client.receive(m => m.params?.message === 'navigation edit');
+    await client.receive(m => published(m) && m.params.diagnostics.some(d => d.message.includes("Field 'edited'")));
+    assert.deepEqual(edits().map(e => e.params.textDocument.version), [2]);
+    fs.writeFileSync(path.join(f.tmp, 'release-fresh v2'), '');
+    await client.receive(contains('fresh v2'));
+    assert.deepEqual(client.received.filter(contains('late v1')).map(m =>
+        m.params.diagnostics.map(d => d.message)), []);
+});
+
+test('workspace search includes an unsaved event until its buffer closes', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client, open } = await navigationClient(t, { immediateHover: true });
+    const saved = open('event saved (t = 0) { }\n');
+    await client.receive(m => m.params?.message === 'native open ' + saved.uri);
+    const search = async id => {
+        client.send({ id, method: 'workspace/symbol', params: { query: '' } });
+        return (await client.receive(m => m.id === id && !m.method)).result;
+    };
+    const file = path.join(f.root, 'draft.c');
+    const uri = f.uri(file);
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, languageId: 'c', version: 1, text: 'event draft (t = 0) { }\n' }
+    } });
+    await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+    const mixed = await search(10);
+    client.send({ method: 'textDocument/didClose', params: { textDocument: { uri } } });
+    const afterClose = await search(11);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(client.received.some(m => m.params?.message === 'native open ' + uri), false);
+    assert.deepEqual(afterClose.map(s => s.name), ['native_only']);
+    assert.ok(mixed.some(s => s.name === 'draft' && s.location.uri === uri),
+        'missing draft from ' + JSON.stringify(mixed.map(s => s.name)));
+});
+
+test('an include-only config cannot opt a file link back into clangd across trusted roots', { timeout: 12000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const traces = [];
+    const cases = [
+        ['both enabled', 'link'], ['disabled first', 'link'], ['disabled last', 'link'],
+        ['disabled first', 'target'], ['disabled last', 'target']
+    ];
+    for (const [order, nested] of cases) {
+        const f = fixture(t);
+        if (order !== 'both enabled') {
+            fs.writeFileSync(path.join(f.root, '.comphy-basilisk'), JSON.stringify({ clangd: { enabled: false } }));
+        }
+        const dir = path.join(f.root, 'case');
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, '.comphy-basilisk'), JSON.stringify({ qcc: { includePaths: ['headers'] } }));
+        const alias = path.join(nested === 'link' ? dir : f.sibling, 'linked.c');
+        fs.symlinkSync(nested === 'target' ? path.join(dir, 'target.c') : f.other, alias);
+        const roots = order === 'disabled last' ? [f.sibling, f.root] : [f.root, f.sibling];
+        const { client, open, edits } = await navigationClient(t, {
+            f, roots, immediateHover: true, configuration: { clangd: explicitAugment }
+        });
+        const text = 'event original (t = 0) { }\n';
+        const link = open(text, alias);
+        const control = open(text, f.other);
+        for (const { uri } of [link, control]) {
+            await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+        }
+        client.send({ method: 'textDocument/didChange', params: {
+            textDocument: { ...link, version: 2 }, contentChanges: [{ text: 'event edited (t = 0) { }\n' }]
+        } });
+        const hover = [];
+        // The enabled sibling's native reply drains any earlier forwarded edits.
+        for (const [id, textDocument] of [[10, link], [11, control]]) {
+            client.send({ id, method: 'textDocument/hover', params: {
+                textDocument, position: { line: 0, character: 7 }
+            } });
+            const reply = await client.receive(m => m.id === id && !m.method);
+            assert.ok('result' in reply);
+            hover.push(JSON.stringify(reply.result).includes('native_only'));
+        }
+        client.send({ id: 12, method: 'workspace/symbol', params: { query: 'edited' } });
+        const symbols = (await client.receive(m => m.id === 12 && !m.method)).result;
+        const logs = client.received.map(m => m.params?.message);
+        if (order !== 'both enabled') assert.deepEqual(symbols.map(s => s.location.uri), [link.uri]);
+        traces.push({
+            order, nested, opened: [link, control].map(doc => logs.includes('native open ' + doc.uri)),
+            edits: edits().map(e => e.params.textDocument.uri === link.uri ? 'link' : 'other'),
+            hoversSent: logs.filter(s => s === 'native hover received').length, hover, symbols: symbols.map(s => s.name)
+        });
+    }
+    const enabled = { opened: [true, true], edits: ['link'], hoversSent: 2, hover: [true, true], symbols: ['native_only'] };
+    const denied = { opened: [false, true], edits: [], hoversSent: 1, hover: [false, true], symbols: ['edited'] };
+    assert.deepEqual(traces, cases.map(([order, nested]) => ({
+        order, nested, ...(order === 'both enabled' ? enabled : denied)
+    })));
+});
+
+test('only live event names supplement empty native locations', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { file, uri, client } = await fileClient(t);
+    const text = '/* example\nevent hidden (t = 0) { }\n*/\n/* label */ event live (t = 0) { }\n';
+    fs.writeFileSync(file, text);
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, version: 1, languageId: 'c', text }
+    } });
+    const locations = [];
+    for (const [line, character] of [[1, 8], [3, 20]]) {
+        for (const method of ['definition', 'references']) {
+            const id = 20 + locations.length;
+            const params = { textDocument: { uri }, position: { line, character } };
+            if (method === 'references') params.context = { includeDeclaration: true };
+            client.send({ id, method: 'textDocument/' + method, params });
+            const reply = await client.receive(m => m.id === id && !m.method);
+            assert.ok('result' in reply);
+            locations.push([reply.result ?? []].flat());
+        }
+    }
+    const declaration = { uri, range: { start: { line: 3, character: 18 }, end: { line: 3, character: 22 } } };
+    assert.deepEqual(locations, [[], [], [declaration], [declaration]]);
+});
+
+test('compiler checks require both sides of a file link', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const { allowed, denied } = documentLinks(f);
+    const qcc = path.join(f.tmp, 'qcc');
+    const output = path.join(f.tmp, 'compiler-inputs');
+    fs.writeFileSync(qcc, `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+cat input.c >> "$LOG"
+`, { mode: 0o700 });
+    const client = makeClient(t, { ...process.env, BASILISK: '', LOG: output,
+        BASILISK_QCC_TRUSTED_ROOTS: f.root, BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: '' });
+    client.send({ id: 1, method: 'initialize', params: { rootUri: f.uri(f.root), capabilities: {} } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    for (const [i, file] of [...allowed, ...denied].entries()) {
+        const uri = f.uri(file);
+        client.send({ method: 'textDocument/didOpen', params: {
+            textDocument: { uri, version: 1, languageId: 'c', text: 'int x' + i + ';\n' }
+        } });
+        await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+    }
+    assert.deepEqual(fs.readFileSync(output, 'utf8').trim().split('\n'), ['int x0;', 'int x1;']);
+});
+
+test('an external file leaves native workspace search available', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client, open } = await navigationClient(t, { immediateHover: true });
+    const project = open('event saved (t = 0) { }\n');
+    await client.receive(m => m.params?.message === 'native open ' + project.uri);
+    const search = async id => {
+        client.send({ id, method: 'workspace/symbol', params: { query: '' } });
+        return (await client.receive(m => m.id === id && !m.method)).result.map(s => s.name);
+    };
+    assert.ok((await search(10)).includes('native_only'));
+    const uri = f.uri(f.other);
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, languageId: 'c', version: 1, text: fs.readFileSync(f.other, 'utf8') }
+    } });
+    await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+    const names = await search(11);
+    // A project hover drains earlier notifications on the native connection.
+    client.send({ id: 12, method: 'textDocument/hover', params: {
+        textDocument: project, position: { line: 0, character: 7 }
+    } });
+    const hover = await client.receive(m => m.id === 12 && !m.method);
+    assert.match(JSON.stringify(hover.result), /native_only/);
+    assert.equal(client.received.some(m => m.params?.message === 'native open ' + uri), false);
+    assert.ok(names.includes('other'), 'missing open external symbol');
+    assert.ok(names.includes('native_only'), 'missing native symbol from ' + JSON.stringify(names));
+});
+
+test('commented events cannot reappear as functions in the outline or workspace', { timeout: 10000 }, async t => {
+    const f = fixture(t);
+    const uri = f.uri(f.document);
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: '',
+        BASILISK_QCC_PATH: '', BASILISK_CLANGD_PATH: '' });
+    client.send({ id: 1, method: 'initialize', params: { rootUri: f.uri(f.root), capabilities: {} } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    const text = [
+        '/*', 'event hidden (t = 0) {', 'scalar fake[];', '}', '#define EXAMPLE 1', '*/',
+        '/* note */ event real (t = 0) {', '}', ''
+    ].join('\n');
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, version: 1, languageId: 'c', text }
+    } });
+    client.send({ id: 2, method: 'textDocument/documentSymbol', params: { textDocument: { uri } } });
+    client.send({ id: 3, method: 'workspace/symbol', params: { query: '' } });
+    const outline = (await client.receive(m => m.id === 2 && !m.method)).result;
+    const workspace = (await client.receive(m => m.id === 3 && !m.method)).result;
+    assert.deepEqual(outline.map(s => s.name), ['real']);
+    assert.deepEqual(workspace.map(s => s.name), ['real']);
+    assert.deepEqual(outline[0].selectionRange.start, { line: 6, character: 17 });
+});
