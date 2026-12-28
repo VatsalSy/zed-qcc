@@ -81,26 +81,29 @@ function createPolicy(env) {
 // Keep the last displayed result while clangd rebuilds. It can combine a
 // save and a later edit into one response for the newer document version.
 class DiagnosticCache {
-    visible = [];
-    latest = [];
-    revision = null;
+    visible = null;
+    latest = null;
     requested = null;
     waiting = false;
 
     refresh(version) {
         this.requested = version;
-        this.waiting = this.revision !== version;
+        this.waiting = this.latest?.version !== version;
         this.visible = this.latest;
     }
 
-    receive(version, diagnostics, settings, versioned = true) {
-        this.latest = diagnostics;
-        this.revision = version;
+    record(version, all, filtered, versioned = true) {
+        this.latest = { version, all, filtered, versioned };
+        return this.latest;
+    }
+
+    show(report, settings) {
+        if (report !== this.latest) return false;
         if (!settings.diagnosticsOnType &&
-            !(settings.diagnosticsOnSave && (this.waiting || this.requested === version))) return false;
+            !(settings.diagnosticsOnSave && (this.waiting || this.requested === report.version))) return false;
         // An unversioned empty notification can belong to the previous tab.
-        if (versioned || diagnostics.length) this.waiting = false;
-        this.visible = diagnostics;
+        if (report.versioned || report.all.length) this.waiting = false;
+        this.visible = report;
         return true;
     }
 }

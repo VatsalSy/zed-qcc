@@ -156,10 +156,10 @@ function extractSymbols(document) {
             }
         }
         // Extract events
-        const eventMatch = /^\s*event\s+(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
+        const eventMatch = /^(\s*event\s+)(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
         if (eventMatch) {
             const documentation = extractDocComment(lines, lineNum);
-            const symbol = createSymbol(eventMatch[1], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[2].trim()})`, lineNum, eventMatch.index, line.length, documentation);
+            const symbol = createSymbol(eventMatch[2], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[3].trim()})`, lineNum, eventMatch[1].length, line.length, documentation);
             symbols.push(symbol);
             currentContainer = symbol;
             continue;
