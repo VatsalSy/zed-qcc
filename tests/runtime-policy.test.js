@@ -54,7 +54,10 @@ test('local executable overrides must be absolute', () => {
     assert.equal(policy.clangdPath, '');
 });
 
-function makeClient(t, env, { deferScopedConfiguration = false, deferGlobalConfiguration = false } = {}) {
+function makeClient(t, env, {
+    deferScopedConfiguration = false, deferGlobalConfiguration = false,
+    configuration = { clangd: { enabled: true, mode: 'augment' } }
+} = {}) {
     const proc = spawn(process.execPath, [path.join(__dirname, '../lsp/server.js'), '--stdio'], {
         env, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -74,7 +77,7 @@ function makeClient(t, env, { deferScopedConfiguration = false, deferGlobalConfi
             if (message.method === 'client/registerCapability') send({ id: message.id, result: null });
             if (message.method === 'workspace/configuration' &&
                 !message.params.items.some(item => item.scopeUri ? deferScopedConfiguration : deferGlobalConfiguration)) {
-                const result = message.params.items.map(() => ({ clangd: { enabled: true, mode: 'augment' } }));
+                const result = message.params.items.map(() => configuration);
                 send({ id: message.id, result });
             }
             received.push(message);
@@ -397,8 +400,7 @@ test('an unversioned empty close does not consume a pending open', () => {
     assert.deepEqual(cache.visible.all, ['current']);
 });
 
-test('first save opens a new file in clangd and loads local includes', { timeout: 15000 }, async t => {
-    if (process.platform === 'win32') return t.skip('POSIX fixture');
+async function fileClient(t) {
     const f = fixture(t);
     const file = path.join(f.root, 'new.c');
     const uri = f.uri(file);
@@ -416,15 +418,19 @@ exec ${quote(process.execPath)} ${quote(stub)}
 const server = rpc.createMessageConnection(new rpc.StreamMessageReader(process.stdin),
     new rpc.StreamMessageWriter(process.stdout));
 server.onRequest('initialize', () => ({ capabilities: {}, serverInfo: { name: 'fixture' } }));
-for (const name of ['didOpen', 'didChange', 'didSave', 'didClose']) {
-    server.onNotification('textDocument/' + name, params => {
-        const line = JSON.stringify({ name, params });
-        require('node:fs').appendFileSync(${JSON.stringify(opened)}, line + '\\n');
-        server.sendNotification('window/logMessage', { type: 3, message: 'fixture ' + name });
-    });
+function record(name, params) {
+    const line = JSON.stringify({ name, params, pid: process.pid });
+    require('node:fs').appendFileSync(${JSON.stringify(opened)}, line + '\\n');
+    server.sendNotification('window/logMessage', { type: 3, message: 'fixture ' + name });
 }
-for (const name of ['textDocument/definition', 'textDocument/references',
-    'textDocument/documentSymbol', 'workspace/symbol']) {
+for (const name of ['didOpen', 'didChange', 'didSave', 'didClose']) {
+    server.onNotification('textDocument/' + name, params => record(name, params));
+}
+server.onRequest('textDocument/definition', params => {
+    record('definition', params);
+    return [];
+});
+for (const name of ['textDocument/references', 'textDocument/documentSymbol', 'workspace/symbol']) {
     server.onRequest(name, () => []);
 }
 server.onRequest('shutdown', () => null);
@@ -437,7 +443,7 @@ for arg in "$@"; do
     case "$arg" in */project-headers) echo 'input.c:1:1: warning: includes loaded' >&2;; esac
 done
 `, { mode: 0o700 });
-    const client = makeClient(t, { ...process.env, BASILISK_QCC_TRUSTED_ROOTS: f.root,
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
         BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd });
     client.send({ id: 1, method: 'initialize', params: {
         rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
@@ -445,6 +451,40 @@ done
     await client.receive(m => m.id === 1);
     client.send({ method: 'initialized', params: {} });
     await client.receive(m => m.params?.message?.includes('clangd initialized (fixture)'));
+    const events = () => fs.readFileSync(opened, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    return { f, file, uri, opened, client, events };
+}
+
+test('empty native definitions fall back only to the event at the cursor', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, file, uri, client, events } = await fileClient(t);
+    for (const [target, text] of [
+        [f.document, 'static int elsewhere;\nevent init (t = 0) { }\n'],
+        [file, 'event init (t = 0) { }\nint copy = elsewhere;\n']
+    ]) {
+        fs.writeFileSync(target, text);
+        client.send({ method: 'textDocument/didOpen', params: {
+            textDocument: { uri: f.uri(target), languageId: 'c', version: 1, text }
+        } });
+    }
+    const locations = [];
+    for (const [id, line, character] of [[10, 0, 7], [11, 1, 12]]) {
+        client.send({ id, method: 'textDocument/definition', params: {
+            textDocument: { uri }, position: { line, character }
+        } });
+        const reply = await client.receive(m => m.id === id && !m.method);
+        assert.ok('result' in reply);
+        locations.push([reply.result ?? []].flat());
+    }
+    assert.equal(events().filter(e => e.name === 'definition').length, 2);
+    assert.deepEqual(locations, [[{ uri, range: {
+        start: { line: 0, character: 6 }, end: { line: 0, character: 10 }
+    } }], []]);
+});
+
+test('first save opens a new file in clangd and loads local includes', { timeout: 15000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { file, uri, opened, client, events } = await fileClient(t);
     const textDocument = { uri, languageId: 'c', version: 1, text: 'event init (t = 0) {\n} // init\n' };
     client.send({ method: 'textDocument/didOpen', params: { textDocument } });
     const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
@@ -482,14 +522,34 @@ done
     fs.unlinkSync(file);
     change(3, 'int no_longer_allowed;\n');
     await reported('didClose');
+    // Restore the path without another editor action. Repeated refreshes must
+    // open the current buffer once and keep navigation on the same client.
+    fs.writeFileSync(file, 'int disk_copy;\n');
+    for (const id of [15, 16]) {
+        const offset = client.received.length;
+        client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 1 }] } });
+        const config = await client.receive((m, i) => i >= offset && m.method === 'workspace/configuration' &&
+            m.params.items[0].scopeUri === uri);
+        await client.receive((m, i) => i > client.received.indexOf(config) && published(m) &&
+            m.params.diagnostics.some(d => d.message === 'includes loaded'));
+        client.send({ id, method: 'textDocument/definition', params: atEvent });
+        const reply = await client.receive(m => m.id === id && !m.method);
+        assert.ok('result' in reply);
+    }
     client.send({ id: 14, method: 'shutdown', params: null });
     await client.receive(m => m.id === 14 && !m.method);
     client.send({ method: 'exit', params: null });
     assert.deepEqual(await once(client.proc, 'exit'), [0, null]);
-    const entries = fs.readFileSync(opened, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(entries.map(e => e.name), ['didOpen', 'didSave', 'didChange', 'didClose']);
+    const entries = events();
+    assert.equal(new Set(entries.map(e => e.pid)).size, 1);
+    assert.deepEqual(entries.map(e => e.name), [
+        'didOpen', 'definition', 'didSave', 'didChange', 'didClose', 'didOpen', 'definition', 'definition'
+    ]);
     assert.deepEqual(entries[0].params.textDocument, textDocument);
-    assert.deepEqual(entries[2].params.contentChanges, [{ text: 'int next;\n' }]);
+    assert.deepEqual(entries[3].params.contentChanges, [{ text: 'int next;\n' }]);
+    assert.deepEqual(entries[5].params.textDocument, {
+        ...textDocument, version: 3, text: 'int no_longer_allowed;\n'
+    });
 });
 
 test('a configured but missing compiler produces a warning', async t => {
@@ -721,11 +781,14 @@ echo 'input.c:1:1: warning: compiled' >&2
     }
 });
 
-async function navigationClient(t, { holdReferences = false, deferScopedConfiguration = false, qcc = '' } = {}) {
-    const f = fixture(t);
+async function navigationClient(t, {
+    holdReferences = false, deferScopedConfiguration = false, immediateHover = false,
+    qcc = '', f = fixture(t), configuration, roots = [f.root]
+} = {}) {
     const clangd = path.join(f.tmp, 'clangd');
     const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
     fs.writeFileSync(clangd, `#!/bin/sh
+printf '%s\\n' "$@" > "$0.args"
 exec ${quote(process.execPath)} "$0.cjs"
 `, { mode: 0o700 });
     fs.writeFileSync(clangd + '.cjs', `const rpc = require(${JSON.stringify(require.resolve('vscode-jsonrpc/node'))});
@@ -738,6 +801,7 @@ const location = { uri: ${JSON.stringify(f.uri(path.join(f.root, 'native_only.h'
 const pending = [];
 reader.listen(async ({ id, method, params }) => {
     if (method === 'initialize') {
+        await log('native folders ' + JSON.stringify([params.rootUri, params.workspaceFolders?.map(f => f.uri)]));
         return send({ id, result: { capabilities: {}, serverInfo: { name: 'navigation' } } });
     }
     if (method === 'exit') process.exit(0);
@@ -749,6 +813,7 @@ reader.listen(async ({ id, method, params }) => {
     }
     if (method === 'textDocument/didOpen') {
         const { uri, version } = params.textDocument;
+        await log('native open ' + uri);
         await send({ method: 'textDocument/publishDiagnostics', params: { uri, version, diagnostics: [
             { range, message: 'unknown type name event' }, { range, message: 'ordinary warning' }
         ] } });
@@ -767,16 +832,21 @@ reader.listen(async ({ id, method, params }) => {
         'textDocument/documentSymbol': [{ name: 'native_only', kind: 12, range, selectionRange: range }],
         'workspace/symbol': [{ name: 'native_only', kind: 12, location }]
     };
+    if (${immediateHover} && method === 'textDocument/hover') {
+        await log('native hover received');
+        return send({ id, result: results[method] });
+    }
+    if (${immediateHover} && method === 'workspace/symbol') return send({ id, result: results[method] });
     pending.push({ id, result: results[method] });
     await log('holding ' + method);
 });
 `);
-    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
-        BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd }, { deferScopedConfiguration });
-    const folder = { name: 'project', uri: f.uri(f.root) };
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: roots.join(path.delimiter),
+        BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd }, { deferScopedConfiguration, configuration });
+    const folders = roots.map(root => ({ name: path.basename(root), uri: f.uri(root) }));
     client.send({ id: 1, method: 'initialize', params: {
-        rootUri: folder.uri, workspaceFolders: [folder],
-        capabilities: { workspace: { workspaceFolders: true, configuration: deferScopedConfiguration || Boolean(qcc) } }
+        rootUri: folders[0].uri, workspaceFolders: folders,
+        capabilities: { workspace: { workspaceFolders: true, configuration: Boolean(configuration || deferScopedConfiguration || qcc) } }
     } });
     await client.receive(m => m.id === 1 && !m.method);
     client.send({ method: 'initialized', params: {} });
@@ -1066,3 +1136,205 @@ echo 'input.c:1:1: warning: recorded' >&2
         ['.', 'project', 'global'], ['.', 'project', 'scoped'], ['.', 'project']
     ]);
 });
+
+test('a project can disable clangd when the client only specifies proxy mode', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const config = path.join(f.root, '.comphy-basilisk');
+    const clangd = path.join(f.tmp, 'clangd');
+    fs.writeFileSync(config, JSON.stringify({ clangd: { enabled: false } }));
+    fs.writeFileSync(clangd, '#!/bin/sh\necho invoked >> "$0.calls"\nexit 1\n', { mode: 0o700 });
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+        BASILISK_QCC_PATH: '', BASILISK_CLANGD_PATH: clangd
+    }, { configuration: { clangd: { mode: 'proxy' } } });
+    client.send({ id: 1, method: 'initialize', params: {
+        rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
+    } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    const uri = f.uri(f.document);
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, version: 1, languageId: 'c', text: 'int sample;\n' }
+    } });
+    const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+    await client.receive(published);
+    // Revalidation follows the launch decision, including startup failures.
+    async function refresh(type) {
+        const start = client.received.length;
+        client.send({ method: 'workspace/didChangeWatchedFiles', params: {
+            changes: [{ uri: f.uri(config), type }]
+        } });
+        await client.receive((m, i) => i >= start && published(m));
+    }
+    await refresh(2);
+    const ranWhileDisabled = fs.existsSync(clangd + '.calls');
+    fs.unlinkSync(config);
+    await refresh(3);
+    assert.ok(fs.existsSync(clangd + '.calls'), 'removing the restriction enables the fixture');
+    assert.equal(ranWhileDisabled, false);
+});
+
+test('project diagnostics mode applies without accepting project launch options', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const other = path.join(f.root, 'other-clangd');
+    fs.writeFileSync(other, '#!/bin/sh\necho invoked > "$0.called"\nexit 1\n', { mode: 0o700 });
+    fs.writeFileSync(path.join(f.root, '.comphy-basilisk'), JSON.stringify({ clangd: {
+        diagnosticsMode: 'all', path: other, args: ['--project-argument']
+    } }));
+    const { client, open } = await navigationClient(t, { f, configuration: { clangd: { mode: 'proxy' } } });
+    assert.equal(fs.existsSync(other + '.called'), false);
+    assert.doesNotMatch(fs.readFileSync(path.join(f.tmp, 'clangd.args'), 'utf8'), /--project-argument/);
+    const { uri } = open('event init (t = 0) { }\n');
+    const report = await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri &&
+        m.params.diagnostics.some(d => d.message === 'ordinary warning'));
+    assert.deepEqual(report.params.diagnostics.map(d => d.message), ['unknown type name event', 'ordinary warning']);
+});
+
+async function checkPendingHover(t, restored) {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { LSPErrorCodes } = require('vscode-languageserver/node');
+    const { f, client } = await navigationClient(t, { deferScopedConfiguration: true, immediateHover: true });
+    const file = path.join(f.root, 'new.c');
+    const textDocument = { uri: f.uri(file) };
+    const text = 'event init (t = 0) { }\n';
+    if (restored) fs.writeFileSync(file, text);
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { ...textDocument, languageId: 'c', version: 1, text }
+    } });
+    const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === textDocument.uri;
+    const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri;
+    const first = await client.receive(scoped);
+    if (restored) {
+        client.send({ id: first.id, result: [{ clangd: { enabled: true } }] });
+        await client.receive(m => published(m) && m.params.diagnostics.some(d => d.source === 'clangd'));
+        // Remove the file silently so clangd still has the original open version.
+        fs.unlinkSync(file);
+    }
+    client.send({ id: 10, method: 'textDocument/hover', params: { textDocument, position: { line: 0, character: 2 } } });
+    // An admitted document requests fresh settings while its path is missing.
+    const pending = restored ? await client.receive(m => scoped(m) && m.id !== first.id) : first;
+    client.send({ id: 11, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+    await client.receive(m => m.id === 11 && !m.method);
+    const offset = client.received.length;
+    fs.writeFileSync(file, text);
+    client.send({ method: 'textDocument/didSave', params: { textDocument } });
+    const saved = await client.receive((m, i) => i >= offset && scoped(m));
+    client.send({ id: saved.id, result: [{ clangd: { enabled: false } }] });
+    await client.receive((m, i) => i >= offset && published(m));
+    client.send({ id: pending.id, result: [{ clangd: { enabled: true } }] });
+    const reply = await client.receive(m => m.id === 10 && !m.method);
+    if (reply.error) assert.equal(reply.error.code, LSPErrorCodes.ContentModified);
+    assert.deepEqual({
+        sent: client.received.some(m => m.params?.message === 'native hover received'),
+        returned: JSON.stringify(reply).includes('native_only')
+    }, { sent: false, returned: false });
+}
+
+test('first save invalidates pending hover settings without a version change', { timeout: 10000 },
+    t => checkPendingHover(t, false));
+
+test('restoring an open file invalidates pending hover settings without a version change', { timeout: 10000 },
+    t => checkPendingHover(t, true));
+
+test('pushed qcc includes follow the open document in a multi-root workspace', { timeout: 12000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const qcc = path.join(f.tmp, 'qcc');
+    const log = path.join(f.tmp, 'argv');
+    const roots = [f.root, f.sibling];
+    const folders = roots.map(root => ({ name: path.basename(root), uri: f.uri(root) }));
+    const project = (root, headers) => {
+        const file = path.join(root, '.comphy-basilisk');
+        fs.mkdirSync(path.join(root, headers));
+        fs.writeFileSync(file, JSON.stringify({ qcc: { includePaths: [headers] } }));
+        return f.uri(file);
+    };
+    project(f.root, 'first');
+    project(f.sibling, 'second');
+    for (const root of roots) fs.mkdirSync(path.join(root, 'client'));
+    fs.writeFileSync(qcc, `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf '%s\\n' "$@" > "$LOG"
+echo 'input.c:1:1: warning: recorded' >&2
+`, { mode: 0o700 });
+    const client = makeClient(t, { ...process.env, BASILISK: '', LOG: log,
+        BASILISK_QCC_TRUSTED_ROOTS: roots.join(path.delimiter), BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: '' });
+    client.send({ id: 1, method: 'initialize', params: {
+        rootUri: folders[0].uri, workspaceFolders: folders, capabilities: { workspace: { workspaceFolders: true } }
+    } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    const ready = m => m.params?.message?.includes('initialized with qcc support');
+    const initial = await client.receive(ready);
+    client.send({ method: 'workspace/didChangeConfiguration', params: {
+        settings: { basilisk: { qcc: { includePaths: ['client'] } } }
+    } });
+    await client.receive(m => ready(m) && m !== initial);
+    const uri = f.uri(f.other);
+    const check = async (method, params) => {
+        const offset = client.received.length;
+        client.send({ method, params });
+        await client.receive((m, i) => i >= offset && m.method === 'textDocument/publishDiagnostics' &&
+            m.params.uri === uri && m.params.diagnostics.some(d => d.message === 'recorded'));
+        const args = fs.readFileSync(log, 'utf8').trim().split('\n');
+        return args.filter((_, i) => args[i - 1] === '-I').map(dir =>
+            path.relative(fs.realpathSync(f.sibling), fs.realpathSync(dir)) || '.');
+    };
+    const opened = await check('textDocument/didOpen', {
+        textDocument: { uri, version: 1, languageId: 'c', text: fs.readFileSync(f.other, 'utf8') }
+    });
+    const watched = await check('workspace/didChangeWatchedFiles', {
+        changes: [{ uri: project(f.sibling, 'changed'), type: 2 }]
+    });
+    const removed = await check('workspace/didChangeWorkspaceFolders', {
+        event: { added: [], removed: [folders[0]] }
+    });
+    assert.equal(client.received.some(m => m.method === 'workspace/configuration'), false);
+    assert.deepEqual([opened, watched, removed], [
+        ['.', 'second', 'client'], ['.', 'changed', 'client'], ['.', 'changed', 'client']
+    ]);
+});
+
+for (const disabledFirst of [true, false]) {
+    test(`per-root clangd opt-out with the disabled folder ${disabledFirst ? 'first' : 'last'}`, { timeout: 8000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const config = path.join(f.root, '.comphy-basilisk');
+        fs.writeFileSync(config, JSON.stringify({ clangd: { enabled: false } }));
+        const roots = disabledFirst ? [f.root, f.sibling] : [f.sibling, f.root];
+        const { client, open } = await navigationClient(t, {
+            f, roots, immediateHover: true, configuration: { clangd: { mode: 'proxy' } }
+        });
+        const docs = [f.document, f.other].map(file => open('event init (t = 0) { }\n', file));
+        for (const { uri } of docs) {
+            await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
+        }
+        // Check both roots again after reloading the same project opt-out.
+        const offset = client.received.length;
+        client.send({ method: 'workspace/didChangeWatchedFiles', params: {
+            changes: [{ uri: f.uri(config), type: 2 }]
+        } });
+        const native = [];
+        for (const [i, textDocument] of docs.entries()) {
+            await client.receive((m, n) => n >= offset && m.method === 'workspace/configuration' &&
+                m.params.items[0].scopeUri === textDocument.uri);
+            const id = 10 + i;
+            client.send({ id, method: 'textDocument/hover', params: {
+                textDocument, position: { line: 0, character: 7 }
+            } });
+            const reply = await client.receive(m => m.id === id && !m.method);
+            assert.ok('result' in reply);
+            native.push(JSON.stringify(reply.result).includes('native_only'));
+        }
+        assert.deepEqual(native, [false, true]);
+        const list = prefix => client.received.map(m => m.params?.message)
+            .filter(value => value?.startsWith(prefix)).map(value => value.slice(prefix.length));
+        const enabled = f.uri(f.sibling);
+        assert.deepEqual(list('native folders ').map(value => JSON.parse(value)), [[enabled, [enabled]]]);
+        assert.deepEqual(list('native open '), [docs[1].uri]);
+        client.send({ id: 12, method: 'workspace/symbol', params: { query: 'init' } });
+        const symbols = (await client.receive(m => m.id === 12 && !m.method)).result;
+        assert.deepEqual(symbols.map(s => s.location.uri).sort(), docs.map(d => d.uri).sort());
+    });
+}
