@@ -27,13 +27,19 @@ if [[ ! -d "${SOURCE_OUT}" ]]; then
 fi
 
 # Stage a complete candidate first; a failed rebase leaves the live snapshot alone.
-STAGING_DIR="$(mktemp -d)"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed-qcc.XXXXXXXX")"
 trap 'rm -rf "${STAGING_DIR}"' EXIT
 mkdir "${STAGING_DIR}/lsp"
 for file in basiliskDetect basiliskDocs basiliskLanguage clangdClient clangdConfig diagnostics pathUtils projectConfig server symbols; do
   cp "${SOURCE_OUT}/${file}.js" "${STAGING_DIR}/lsp/"
 done
-if ! (cd "${STAGING_DIR}" && git apply "${SCRIPT_DIR}/zed-server-hardening.patch"); then
+# Ignore inherited Git state and any repository around the staging area.
+# Otherwise git apply can silently skip every path outside the current prefix.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+if ! (
+  cd "${STAGING_DIR}" || exit 1
+  GIT_CEILING_DIRECTORIES="$(cd .. && pwd -P)" git apply "${SCRIPT_DIR}/zed-server-hardening.patch"
+); then
   echo "Zed's local runtime hardening patch no longer applies; rebase and review it before syncing." >&2
   exit 1
 fi
