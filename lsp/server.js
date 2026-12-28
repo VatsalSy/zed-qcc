@@ -233,37 +233,73 @@ async function refreshTools(generation, reloadDocs, revalidate = true) {
 /**
  * Get document settings
  */
-function getDocumentSettings(resource) {
+function getDocumentSettings(resource, onSave = false) {
     // Resolve project and client paths per document even when settings
     // arrive by notification. A different folder can have different headers.
     // An editor can open a file before it exists. Re-read project settings
     // when the first save makes the path eligible for native tools.
-    const root = toolPolicy.rootForDocument(resource, nativeRoots());
+    const currentRoot = toolPolicy.rootForDocument(resource, nativeRoots());
     const cached = documentSettings.get(resource);
-    if (cached && cached.root === root) return cached.result;
+    // A pending URI lookup binds its project at reply time. Share it
+    // across restoration, except when an explicit save needs a fresh scope.
+    const restoring = !onSave && currentRoot && cached?.root === null && !cached.settings;
+    if (cached && (cached.root === currentRoot || restoring)) return cached.result;
     // A document may open before the global preferences arrive. Request
     // both concurrently, then apply only explicit document overrides.
     const scoped = hasConfigurationCapability
         ? connection.workspace.getConfiguration({ scopeUri: resource, section: 'basilisk' }) : null;
-    const result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
-        if (documentSettings.get(resource)?.result !== result) return globalSettings;
+    const entry = { root: currentRoot };
+    entry.result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
+        if (documentSettings.get(resource) !== entry) return null;
+        // The RPC is scoped to a URI. Bind project settings to the folder
+        // that actually contains the file when the reply arrives.
+        const root = toolPolicy.rootForDocument(resource, nativeRoots());
+        entry.root = root;
         const filePath = vscode_uri_1.URI.parse(resource).fsPath;
-        const project = applyProjectConfig(diagnostics_1.defaultSettings,
-            root && toolPolicy.allowsDocument(resource, nativeRoots()) ? path.dirname(filePath) : null);
+        const project = applyProjectConfig(diagnostics_1.defaultSettings, root ? path.dirname(filePath) : null);
         // Project headers take precedence. An explicit scoped include list
         // replaces the global list, including when the scoped list is empty.
         const inherited = Array.isArray(config?.qcc?.includePaths)
             ? { ...clientSettings, qcc: {} } : clientSettings;
         const merged = mergeSettings(mergeSettings(project, inherited), config);
-        return resolveQccIncludePaths(merged, root || getWorkspaceRootPath() || path.dirname(filePath));
+        entry.settings = resolveQccIncludePaths(merged, root || getWorkspaceRootPath() || path.dirname(filePath));
+        return entry.settings;
     }, () => {
         // A transient client error must not crash the server or start a
         // compiler with defaults. Retry on the next settings refresh.
-        return mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
+        entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
+        return entry.settings;
     });
-    documentSettings.set(resource, { root, result });
-    return result;
+    documentSettings.set(resource, entry);
+    return entry.result;
 }
+// An editor can replace or restore a file without changing its text version.
+function currentSettings(uri, request) {
+    const entry = documentSettings.get(uri);
+    return entry?.result === request && entry.root === toolPolicy.rootForDocument(uri, nativeRoots());
+}
+
+// Opening, saving and native reports can all wait on the same obsolete
+// settings. Share one fresh lookup if the document is still relevant.
+async function diagnosticSettings(uri, relevant, onSave = false) {
+    let request = getDocumentSettings(uri, onSave);
+    let settings = await request;
+    if (relevant() && !currentSettings(uri, request)) {
+        request = getDocumentSettings(uri);
+        settings = await request;
+    }
+    // A save can supersede the replacement even with save checks off.
+    // Join its existing response once. Do not issue another request.
+    if (!settings && relevant()) {
+        const active = documentSettings.get(uri);
+        if (active && active.result !== request) {
+            request = active.result;
+            settings = await request;
+        }
+    }
+    return { request, settings };
+}
+
 /**
  * Document opened
  */
@@ -323,26 +359,30 @@ async function validateTextDocument(document, trigger) {
     // validate the saved contents, not the next edit.
     const text = document.getText();
     const order = ++nextValidation;
-    let config = getDocumentSettings(uri);
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
-    const current = () => stillOpen() && documentSettings.get(uri)?.result === config;
     if (trigger !== 'change') diagnosticsFor(uri).refresh(version);
-    let settings = await config;
-    // First save can replace the settings of a pending open or edit without
-    // starting a check of its own. Use the replacement for those checks.
-    if (trigger !== 'save' && stillOpen() && !current()) {
-        config = getDocumentSettings(uri);
-        settings = await config;
-    }
-    if (!current() || (pendingDiagnostics.get(uri) ?? 0) > order) return;
+    const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
+    if (!settings || !stillOpen() || !currentSettings(uri, request) ||
+        (pendingDiagnostics.get(uri) ?? 0) > order) return;
+    const checkedRoot = documentSettings.get(uri).root;
     if (trigger === 'change' && (!settings.diagnosticsOnType || version !== document.version)) return;
     if (trigger === 'save' && !settings.diagnosticsOnSave) return;
     // Only eligible checks can supersede a saved result.
     pendingDiagnostics.set(uri, order);
     const diagnostics = await collectLocalDiagnostics(uri, text, settings, trigger);
-    if (!current() || pendingDiagnostics.get(uri) !== order) return;
+    // The compiler read the captured buffer, even if its file has since
+    // vanished. Keep that result until a newer eligible check takes over.
+    if (!stillOpen() || pendingDiagnostics.get(uri) !== order) return;
     localDiagnostics.set(uri, diagnostics);
-    publishDiagnostics(uri, settings);
+    const latest = documentSettings.get(uri);
+    if (latest?.settings && currentSettings(uri, latest.result)) {
+        publishDiagnostics(uri, latest.settings);
+    } else {
+        // A hover during removal can leave a missing-path lookup cached or
+        // pending. Keep the checked view only in its original project.
+        const restored = checkedRoot !== null && checkedRoot === toolPolicy.rootForDocument(uri, nativeRoots());
+        publishDiagnostics(uri, settings, restored);
+    }
 }
 function mergeStringArrays(primary, secondary) {
     if (!secondary || secondary.length === 0) {
@@ -590,10 +630,11 @@ async function ensureClangd(settings, qccAvailable) {
         const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, doc.getText());
         const report = cache.record(revision, normalized, filtered, Number.isInteger(version));
         const generation = workspaceGeneration;
-        void getDocumentSettings(uri).then(settings => {
-            if (generation !== workspaceGeneration || client !== clangdClient ||
-                documents.get(uri) !== doc || doc.version !== revision ||
-                clangdDiagnostics.get(uri) !== cache || !allowsClangdDocument(uri)) return;
+        const relevant = () => generation === workspaceGeneration && client === clangdClient &&
+            documents.get(uri) === doc && doc.version === revision &&
+            clangdDiagnostics.get(uri) === cache && cache.latest === report;
+        void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
+            if (!settings || !relevant() || !currentSettings(uri, request) || !allowsClangdDocument(uri)) return;
             if (cache.show(report, settings)) publishDiagnostics(uri, settings);
         });
     });
@@ -670,10 +711,10 @@ function diagnosticsFor(uri) {
     if (!clangdDiagnostics.has(uri)) clangdDiagnostics.set(uri, new DiagnosticCache());
     return clangdDiagnostics.get(uri);
 }
-function publishDiagnostics(uri, settings) {
+function publishDiagnostics(uri, settings, includeClangd = true) {
     const mode = settings.clangd.diagnosticsMode;
     const report = clangdDiagnostics.get(uri)?.visible;
-    const clangd = report && mode !== 'none' && shouldProxyToClangd(settings, uri)
+    const clangd = includeClangd && report && mode !== 'none' && shouldProxyToClangd(settings, uri)
         ? (mode === 'filtered' ? report.filtered : report.all) : [];
     const local = localDiagnostics.get(uri) || [];
     const merged = dedupeDiagnostics([...clangd, ...local]);
@@ -881,6 +922,7 @@ async function requestClangd(method, params) {
     // Undefined means no native answer. A successful null or empty list
     // can instead mean that clangd found no matching location.
     if (!client?.isReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
+    const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
     const config = uri ? getDocumentSettings(uri) : null;
     const settings = config ? await config : globalSettings;
     const current = () => {
@@ -892,8 +934,9 @@ async function requestClangd(method, params) {
         }
         // A first save can replace the scoped settings without incrementing
         // the text version. Check the same promise on both sides of the RPC.
-        return client === clangdClient && (!uri || documentSettings.get(uri)?.result === config) &&
-            shouldProxyToClangd(settings, uri);
+        if (uri && (!requestedRoot || documentSettings.get(uri)?.root !== requestedRoot ||
+            !currentSettings(uri, config))) return false;
+        return client === clangdClient && shouldProxyToClangd(settings, uri);
     };
     if (!current()) return undefined;
     let result;

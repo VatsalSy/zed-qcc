@@ -646,7 +646,7 @@ index 8d9b380..e22b416 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..335d10e 100644
+index 86541d9..58d023e 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -726,7 +726,7 @@ index 86541d9..335d10e 100644
          }
      };
      if (hasWorkspaceFolderCapability) {
-@@ -164,93 +170,98 @@ connection.onInitialize((params) => {
+@@ -164,101 +170,142 @@ connection.onInitialize((params) => {
   * Server initialized
   */
  connection.onInitialized(async () => {
@@ -841,7 +841,7 @@ index 86541d9..335d10e 100644
  /**
   * Get document settings
   */
- function getDocumentSettings(resource) {
+-function getDocumentSettings(resource) {
 -    if (!hasConfigurationCapability) {
 -        return Promise.resolve(globalSettings);
 -    }
@@ -858,39 +858,76 @@ index 86541d9..335d10e 100644
 -            return resolveQccIncludePaths(merged, rootPath);
 -        });
 -        documentSettings.set(resource, result);
--    }
++function getDocumentSettings(resource, onSave = false) {
 +    // Resolve project and client paths per document even when settings
 +    // arrive by notification. A different folder can have different headers.
 +    // An editor can open a file before it exists. Re-read project settings
 +    // when the first save makes the path eligible for native tools.
-+    const root = toolPolicy.rootForDocument(resource, nativeRoots());
++    const currentRoot = toolPolicy.rootForDocument(resource, nativeRoots());
 +    const cached = documentSettings.get(resource);
-+    if (cached && cached.root === root) return cached.result;
++    // A pending URI lookup binds its project at reply time. Share it
++    // across restoration, except when an explicit save needs a fresh scope.
++    const restoring = !onSave && currentRoot && cached?.root === null && !cached.settings;
++    if (cached && (cached.root === currentRoot || restoring)) return cached.result;
 +    // A document may open before the global preferences arrive. Request
 +    // both concurrently, then apply only explicit document overrides.
 +    const scoped = hasConfigurationCapability
 +        ? connection.workspace.getConfiguration({ scopeUri: resource, section: 'basilisk' }) : null;
-+    const result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
-+        if (documentSettings.get(resource)?.result !== result) return globalSettings;
++    const entry = { root: currentRoot };
++    entry.result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
++        if (documentSettings.get(resource) !== entry) return null;
++        // The RPC is scoped to a URI. Bind project settings to the folder
++        // that actually contains the file when the reply arrives.
++        const root = toolPolicy.rootForDocument(resource, nativeRoots());
++        entry.root = root;
 +        const filePath = vscode_uri_1.URI.parse(resource).fsPath;
-+        const project = applyProjectConfig(diagnostics_1.defaultSettings,
-+            root && toolPolicy.allowsDocument(resource, nativeRoots()) ? path.dirname(filePath) : null);
++        const project = applyProjectConfig(diagnostics_1.defaultSettings, root ? path.dirname(filePath) : null);
 +        // Project headers take precedence. An explicit scoped include list
 +        // replaces the global list, including when the scoped list is empty.
 +        const inherited = Array.isArray(config?.qcc?.includePaths)
 +            ? { ...clientSettings, qcc: {} } : clientSettings;
 +        const merged = mergeSettings(mergeSettings(project, inherited), config);
-+        return resolveQccIncludePaths(merged, root || getWorkspaceRootPath() || path.dirname(filePath));
++        entry.settings = resolveQccIncludePaths(merged, root || getWorkspaceRootPath() || path.dirname(filePath));
++        return entry.settings;
 +    }, () => {
 +        // A transient client error must not crash the server or start a
 +        // compiler with defaults. Retry on the next settings refresh.
-+        return mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
++        entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
++        return entry.settings;
 +    });
-+    documentSettings.set(resource, { root, result });
-     return result;
++    documentSettings.set(resource, entry);
++    return entry.result;
++}
++// An editor can replace or restore a file without changing its text version.
++function currentSettings(uri, request) {
++    const entry = documentSettings.get(uri);
++    return entry?.result === request && entry.root === toolPolicy.rootForDocument(uri, nativeRoots());
++}
++
++// Opening, saving and native reports can all wait on the same obsolete
++// settings. Share one fresh lookup if the document is still relevant.
++async function diagnosticSettings(uri, relevant, onSave = false) {
++    let request = getDocumentSettings(uri, onSave);
++    let settings = await request;
++    if (relevant() && !currentSettings(uri, request)) {
++        request = getDocumentSettings(uri);
++        settings = await request;
++    }
++    // A save can supersede the replacement even with save checks off.
++    // Join its existing response once. Do not issue another request.
++    if (!settings && relevant()) {
++        const active = documentSettings.get(uri);
++        if (active && active.result !== request) {
++            request = active.result;
++            settings = await request;
++        }
+     }
+-    return result;
++    return { request, settings };
  }
++
  /**
-@@ -258,7 +269,7 @@ function getDocumentSettings(resource) {
+  * Document opened
   */
  documents.onDidOpen(event => {
      symbolIndex.indexDocument(event.document);
@@ -899,7 +936,7 @@ index 86541d9..335d10e 100644
      void validateTextDocument(event.document, 'open');
  });
  /**
-@@ -266,7 +277,7 @@ documents.onDidOpen(event => {
+@@ -266,7 +313,7 @@ documents.onDidOpen(event => {
   */
  documents.onDidChangeContent(change => {
      symbolIndex.indexDocument(change.document);
@@ -908,7 +945,7 @@ index 86541d9..335d10e 100644
      void validateTextDocument(change.document, 'change');
  });
  /**
-@@ -274,11 +285,13 @@ documents.onDidChangeContent(change => {
+@@ -274,11 +321,13 @@ documents.onDidChangeContent(change => {
   */
  documents.onDidClose(event => {
      documentSettings.delete(event.document.uri);
@@ -924,7 +961,7 @@ index 86541d9..335d10e 100644
      connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
      forwardDidClose(event.document);
  });
-@@ -286,25 +299,50 @@ documents.onDidClose(event => {
+@@ -286,25 +335,54 @@ documents.onDidClose(event => {
   * Document saved - run full diagnostics
   */
  documents.onDidSave(async (event) => {
@@ -959,39 +996,42 @@ index 86541d9..335d10e 100644
 -    const diagnostics = await collectLocalDiagnostics(document, settings, trigger);
 -    if (localDiagnosticsVersion.get(document.uri) !== version) {
 -        return;
--    }
--    localDiagnostics.set(document.uri, diagnostics);
--    publishDiagnostics(document.uri, settings);
 +    const generation = workspaceGeneration;
 +    const { uri, version } = document;
 +    // TextDocuments updates the same object in place. A delayed save must
 +    // validate the saved contents, not the next edit.
 +    const text = document.getText();
 +    const order = ++nextValidation;
-+    let config = getDocumentSettings(uri);
 +    const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
-+    const current = () => stillOpen() && documentSettings.get(uri)?.result === config;
 +    if (trigger !== 'change') diagnosticsFor(uri).refresh(version);
-+    let settings = await config;
-+    // First save can replace the settings of a pending open or edit without
-+    // starting a check of its own. Use the replacement for those checks.
-+    if (trigger !== 'save' && stillOpen() && !current()) {
-+        config = getDocumentSettings(uri);
-+        settings = await config;
-+    }
-+    if (!current() || (pendingDiagnostics.get(uri) ?? 0) > order) return;
++    const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
++    if (!settings || !stillOpen() || !currentSettings(uri, request) ||
++        (pendingDiagnostics.get(uri) ?? 0) > order) return;
++    const checkedRoot = documentSettings.get(uri).root;
 +    if (trigger === 'change' && (!settings.diagnosticsOnType || version !== document.version)) return;
 +    if (trigger === 'save' && !settings.diagnosticsOnSave) return;
 +    // Only eligible checks can supersede a saved result.
 +    pendingDiagnostics.set(uri, order);
 +    const diagnostics = await collectLocalDiagnostics(uri, text, settings, trigger);
-+    if (!current() || pendingDiagnostics.get(uri) !== order) return;
++    // The compiler read the captured buffer, even if its file has since
++    // vanished. Keep that result until a newer eligible check takes over.
++    if (!stillOpen() || pendingDiagnostics.get(uri) !== order) return;
 +    localDiagnostics.set(uri, diagnostics);
-+    publishDiagnostics(uri, settings);
++    const latest = documentSettings.get(uri);
++    if (latest?.settings && currentSettings(uri, latest.result)) {
++        publishDiagnostics(uri, latest.settings);
++    } else {
++        // A hover during removal can leave a missing-path lookup cached or
++        // pending. Keep the checked view only in its original project.
++        const restored = checkedRoot !== null && checkedRoot === toolPolicy.rootForDocument(uri, nativeRoots());
++        publishDiagnostics(uri, settings, restored);
+     }
+-    localDiagnostics.set(document.uri, diagnostics);
+-    publishDiagnostics(document.uri, settings);
  }
  function mergeStringArrays(primary, secondary) {
      if (!secondary || secondary.length === 0) {
-@@ -321,51 +359,66 @@ function mergeStringArrays(primary, secondary) {
+@@ -321,51 +399,66 @@ function mergeStringArrays(primary, secondary) {
      }
      return merged;
  }
@@ -1090,7 +1130,7 @@ index 86541d9..335d10e 100644
  }
  function resolveQccIncludePaths(settings, baseDir) {
      const includePaths = settings.qcc?.includePaths ?? [];
-@@ -381,45 +434,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+@@ -381,45 +474,25 @@ function resolveQccIncludePaths(settings, baseDir) {
          }
      };
  }
@@ -1152,7 +1192,7 @@ index 86541d9..335d10e 100644
      try {
          await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
      }
-@@ -428,29 +461,9 @@ async function refreshBasiliskDocumentation(settings) {
+@@ -428,29 +501,9 @@ async function refreshBasiliskDocumentation(settings) {
          connection.console.warn(message);
      }
  }
@@ -1184,7 +1224,7 @@ index 86541d9..335d10e 100644
      const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
      const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
      if (!settings.enableDiagnostics) {
-@@ -458,7 +471,7 @@ async function checkQccAndLog(settings) {
+@@ -458,7 +511,7 @@ async function checkQccAndLog(settings) {
      }
      if (!qccAvailable) {
          connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
@@ -1193,7 +1233,7 @@ index 86541d9..335d10e 100644
      }
      else {
          const label = resolvedQccPath || settings.qccPath;
-@@ -475,8 +488,26 @@ function getWorkspaceRootPath() {
+@@ -475,8 +528,26 @@ function getWorkspaceRootPath() {
      }
      return null;
  }
@@ -1221,7 +1261,7 @@ index 86541d9..335d10e 100644
          path: settings.clangd.path,
          args,
          compileCommandsDir,
-@@ -484,8 +515,18 @@ function buildClangdConfigKey(settings, args, compileCommandsDir) {
+@@ -484,8 +555,18 @@ function buildClangdConfigKey(settings, args, compileCommandsDir) {
      });
  }
  async function ensureClangd(settings, qccAvailable) {
@@ -1241,7 +1281,7 @@ index 86541d9..335d10e 100644
      if (!shouldEnable) {
          await stopClangd();
          return;
-@@ -493,11 +534,16 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -493,11 +574,16 @@ async function ensureClangd(settings, qccAvailable) {
      if (!initializeParams) {
          return;
      }
@@ -1260,7 +1300,7 @@ index 86541d9..335d10e 100644
      if (compileCommandsDir) {
          args.push(`--compile-commands-dir=${compileCommandsDir}`);
      }
-@@ -509,81 +555,90 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -509,81 +595,91 @@ async function ensureClangd(settings, qccAvailable) {
              ...settings.clangd,
              fallbackFlags
          }
@@ -1330,10 +1370,11 @@ index 86541d9..335d10e 100644
 +        const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, doc.getText());
 +        const report = cache.record(revision, normalized, filtered, Number.isInteger(version));
 +        const generation = workspaceGeneration;
-+        void getDocumentSettings(uri).then(settings => {
-+            if (generation !== workspaceGeneration || client !== clangdClient ||
-+                documents.get(uri) !== doc || doc.version !== revision ||
-+                clangdDiagnostics.get(uri) !== cache || !allowsClangdDocument(uri)) return;
++        const relevant = () => generation === workspaceGeneration && client === clangdClient &&
++            documents.get(uri) === doc && doc.version === revision &&
++            clangdDiagnostics.get(uri) === cache && cache.latest === report;
++        void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
++            if (!settings || !relevant() || !currentSettings(uri, request) || !allowsClangdDocument(uri)) return;
 +            if (cache.show(report, settings)) publishDiagnostics(uri, settings);
 +        });
      });
@@ -1395,7 +1436,7 @@ index 86541d9..335d10e 100644
      const diagnostics = [];
      const runOnType = settings.diagnosticsOnType;
      const runOnSave = settings.diagnosticsOnSave;
-@@ -591,15 +646,17 @@ async function collectLocalDiagnostics(document, settings, trigger) {
+@@ -591,15 +687,17 @@ async function collectLocalDiagnostics(document, settings, trigger) {
          (trigger === 'change' && runOnType) ||
          (trigger === 'save' && runOnSave);
      if (runQuick) {
@@ -1416,24 +1457,25 @@ index 86541d9..335d10e 100644
              diagnostics.push(...compilerDiagnostics);
          }
          catch (error) {
-@@ -609,8 +666,15 @@ async function collectLocalDiagnostics(document, settings, trigger) {
+@@ -609,8 +707,15 @@ async function collectLocalDiagnostics(document, settings, trigger) {
      }
      return diagnostics;
  }
+-function publishDiagnostics(uri, settings) {
+-    const clangd = clangdDiagnostics.get(uri) || [];
 +function diagnosticsFor(uri) {
 +    if (!clangdDiagnostics.has(uri)) clangdDiagnostics.set(uri, new DiagnosticCache());
 +    return clangdDiagnostics.get(uri);
 +}
- function publishDiagnostics(uri, settings) {
--    const clangd = clangdDiagnostics.get(uri) || [];
++function publishDiagnostics(uri, settings, includeClangd = true) {
 +    const mode = settings.clangd.diagnosticsMode;
 +    const report = clangdDiagnostics.get(uri)?.visible;
-+    const clangd = report && mode !== 'none' && shouldProxyToClangd(settings, uri)
++    const clangd = includeClangd && report && mode !== 'none' && shouldProxyToClangd(settings, uri)
 +        ? (mode === 'filtered' ? report.filtered : report.all) : [];
      const local = localDiagnostics.get(uri) || [];
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
-@@ -637,50 +701,36 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +742,36 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1508,7 +1550,7 @@ index 86541d9..335d10e 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +764,16 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +805,16 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -1551,7 +1593,7 @@ index 86541d9..335d10e 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +785,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +826,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -1560,7 +1602,7 @@ index 86541d9..335d10e 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +872,62 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +913,64 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -1583,6 +1625,7 @@ index 86541d9..335d10e 100644
 +    // Undefined means no native answer. A successful null or empty list
 +    // can instead mean that clangd found no matching location.
 +    if (!client?.isReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
++    const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
 +    const config = uri ? getDocumentSettings(uri) : null;
 +    const settings = config ? await config : globalSettings;
 +    const current = () => {
@@ -1594,8 +1637,9 @@ index 86541d9..335d10e 100644
 +        }
 +        // A first save can replace the scoped settings without incrementing
 +        // the text version. Check the same promise on both sides of the RPC.
-+        return client === clangdClient && (!uri || documentSettings.get(uri)?.result === config) &&
-+            shouldProxyToClangd(settings, uri);
++        if (uri && (!requestedRoot || documentSettings.get(uri)?.root !== requestedRoot ||
++            !currentSettings(uri, config))) return false;
++        return client === clangdClient && shouldProxyToClangd(settings, uri);
 +    };
 +    if (!current()) return undefined;
 +    let result;
@@ -1639,7 +1683,7 @@ index 86541d9..335d10e 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +952,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +995,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -1671,7 +1715,7 @@ index 86541d9..335d10e 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +974,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1017,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -1702,7 +1746,7 @@ index 86541d9..335d10e 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +997,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1040,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -1734,7 +1778,7 @@ index 86541d9..335d10e 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,36 +1015,16 @@ connection.onReferences(async (params) => {
+@@ -972,36 +1058,16 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -1775,7 +1819,7 @@ index 86541d9..335d10e 100644
      const symbols = symbolIndex.findSymbols(params.query);
      return symbols.map(s => ({
          name: s.name,
-@@ -1075,4 +1098,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1141,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');

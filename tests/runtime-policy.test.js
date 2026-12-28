@@ -1338,3 +1338,258 @@ for (const disabledFirst of [true, false]) {
         assert.deepEqual(symbols.map(s => s.location.uri).sort(), docs.map(d => d.uri).sort());
     });
 }
+
+for (const [diagnosticsMode, openFirst, onRestore] of [
+    ['none', false], ['all', false], ['none', true], ['all', true],
+    ['none', true, 'two hovers'], ['all', true, 'two hovers'], ['none', true, 'edit'], ['none', true, 'save checks off']
+]) {
+    const order = onRestore ?? (openFirst ? 'open settings first' : 'hover settings first');
+    const secondHover = onRestore === 'two hovers';
+    test(`silent file restoration honours project diagnostics mode ${diagnosticsMode}, ${order}`, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        fs.writeFileSync(path.join(f.root, '.comphy-basilisk'), JSON.stringify({ clangd: { diagnosticsMode } }));
+        const { client, open } = await navigationClient(t, { f, deferScopedConfiguration: true, immediateHover: true });
+        const text = 'event init (t = 0) { }\nscalar field;\n';
+        const textDocument = open(text);
+        const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === textDocument.uri;
+        const initial = await client.receive(scoped);
+        await client.receive(m => m.params?.message === 'native diagnostics sent');
+        // While the native report waits for settings, a hover sees the missing file.
+        fs.unlinkSync(f.document);
+        const sendHover = id => client.send({ id, method: 'textDocument/hover', params: {
+            textDocument, position: { line: 0, character: 2 }
+        } });
+        sendHover(10);
+        const missing = await client.receive(m => scoped(m) && m.id !== initial.id);
+        const settings = { diagnosticsOnType: false, diagnosticsOnSave: onRestore !== 'save checks off' };
+        const reply = m => client.send({ id: m.id, result: [settings] });
+        // Semantic tokens drain earlier local work without changing the document or its settings.
+        const barrier = async id => {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            await client.receive(m => m.id === id && !m.method);
+        };
+        if (openFirst) {
+            reply(initial);
+            await barrier(11);
+        }
+        fs.writeFileSync(f.document, text);
+        if (secondHover) {
+            // The restored hover can share the pending lookup or start another.
+            sendHover(14);
+        } else if (onRestore === 'save checks off') {
+            client.send({ method: 'textDocument/didSave', params: { textDocument } });
+        } else if (onRestore === 'edit') {
+            // Correct the field in v2. With on-type checks off, v1's warning must survive.
+            client.send({ method: 'textDocument/didChange', params: {
+                textDocument: { ...textDocument, version: 2 }, contentChanges: [{ text: 'scalar field[];\n' }]
+            } });
+        }
+        if (onRestore) await barrier(15);
+        reply(missing);
+        const hover = await client.receive(m => m.id === 10 && !m.method);
+        if (!openFirst) reply(initial);
+        await barrier(12);
+        const fresh = client.received.find(m => scoped(m) && m !== initial && m !== missing);
+        if (fresh) {
+            reply(fresh);
+            await barrier(13);
+        }
+        if (secondHover) {
+            const restored = await client.receive(m => m.id === 14 && !m.method);
+            assert.ok('result' in restored);
+        } else {
+            assert.equal(client.received.some(m => m.params?.message === 'native hover received'), false);
+        }
+        assert.equal(JSON.stringify(hover).includes('native_only'), false);
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri;
+        const reports = client.received.filter(published).map(m => m.params.diagnostics);
+        const native = d => d.source === 'clangd';
+        if (diagnosticsMode === 'none') assert.deepEqual(reports.flat().filter(native), []);
+        const last = reports.at(-1);
+        assert.ok(last?.some(d => d.source === 'basilisk-lsp' && d.message.includes("Field 'field'")),
+            'missing local diagnostic for the open document');
+        if (diagnosticsMode === 'all') {
+            assert.deepEqual(last.filter(native).map(d => d.message), ['unknown type name event', 'ordinary warning']);
+        }
+    });
+}
+
+test('a hover cannot cache client defaults for a file that vanished before settings arrived', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client, open } = await navigationClient(t, {
+        deferScopedConfiguration: true, immediateHover: true, configuration: { clangd: { mode: 'proxy' } }
+    });
+    const dir = path.join(f.root, 'case');
+    const file = path.join(dir, 'drop.c');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, '.comphy-basilisk'), JSON.stringify({ clangd: { enabled: false } }));
+    const text = 'event init (t = 0) { }\n';
+    const textDocument = open(text, file);
+    const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === textDocument.uri;
+    const answer = request => client.send({ id: request.id, result: [{}] });
+    const initial = await client.receive(scoped);
+    await client.receive(m => m.params?.message === 'native diagnostics sent');
+    answer(initial);
+    await client.receive(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri);
+
+    // No save, edit or refresh. Only hover is waiting on each new lookup.
+    const hover = id => client.send({ id, method: 'textDocument/hover', params: {
+        textDocument, position: { line: 0, character: 7 }
+    } });
+    fs.unlinkSync(file);
+    hover(10);
+    const missing = await client.receive(m => scoped(m) && m.id !== initial.id);
+    answer(missing);
+    await client.receive(m => m.id === 10 && !m.method);
+    fs.writeFileSync(file, text);
+    hover(11);
+    const pending = await client.receive(m => scoped(m) && m.id !== initial.id && m.id !== missing.id);
+    fs.unlinkSync(file);
+    answer(pending);
+    await client.receive(m => m.id === 11 && !m.method);
+    const nativeHover = m => m.params?.message === 'native hover received';
+    assert.equal(client.received.some(nativeHover), false);
+
+    fs.writeFileSync(file, text);
+    const offset = client.received.length;
+    hover(12);
+    const done = m => m.id === 12 && !m.method;
+    const next = await client.receive((m, i) => i >= offset && (scoped(m) || done(m)));
+    if (scoped(next)) answer(next);
+    const reply = await client.receive(done);
+    assert.match(JSON.stringify(reply.result), /event/);
+    assert.deepEqual({
+        refreshed: scoped(next),
+        sent: client.received.some(nativeHover),
+        returned: JSON.stringify(reply.result).includes('native_only')
+    }, { refreshed: true, sent: false, returned: false });
+});
+
+function savedCompiler(f) {
+    const qcc = path.join(f.tmp, 'qcc');
+    fs.writeFileSync(qcc, `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+read line < input.c
+if [ "$line" = 'scalar saved;' ]; then
+    touch "$0.gate" || exit 1
+    ln -s "$PWD/input.c" "$0.input"
+    while [ -f "$0.gate" ]; do sleep 0.02; done
+fi
+printf 'input.c:1:1: warning: %s\\n' "$line" >&2
+`, { mode: 0o700 });
+    return qcc;
+}
+
+async function holdSavedCheck(f, client, qcc) {
+    const uri = f.uri(f.document);
+    const staged = qcc + '.input';
+    const text = 'scalar saved;\n';
+    client.send({ method: 'textDocument/didChange', params: {
+        textDocument: { uri, version: 2 }, contentChanges: [{ text }]
+    } });
+    fs.writeFileSync(f.document, text);
+    client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+    const waitForInput = present => new Promise(resolve => {
+        const check = () => {
+            if (fs.existsSync(staged) !== present) return;
+            fs.unwatchFile(staged, check);
+            resolve();
+        };
+        fs.watchFile(staged, { interval: 10, persistent: false }, check);
+        check();
+    });
+    await waitForInput(true);
+    assert.equal(fs.readFileSync(staged, 'utf8'), text);
+    const release = async () => {
+        fs.unlinkSync(qcc + '.gate');
+        // The server removes the staged input after the compiler exits.
+        await waitForInput(false);
+    };
+    return { text, release };
+}
+
+test('a saved check survives removal of the original file', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const qcc = savedCompiler(f);
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+        BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: '', TMPDIR: f.tmp });
+    const uri = f.uri(f.document);
+    client.send({ id: 1, method: 'initialize', params: { rootUri: f.uri(f.root), capabilities: {} } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri, version: 1, languageId: 'c', text: 'scalar old;\n' }
+    } });
+    const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+    await client.receive(m => published(m) && m.params.diagnostics.some(d => d.message === 'scalar old;'));
+    const { release } = await holdSavedCheck(f, client, qcc);
+    fs.unlinkSync(f.document);
+    await release();
+    assert.equal(fs.existsSync(f.document), false);
+    client.send({ id: 2, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+    await client.receive(m => m.id === 2 && !m.method);
+    const last = client.received.filter(published).at(-1);
+    assert.deepEqual(last.params.diagnostics.map(d => [d.source, d.message]), [
+        ['basilisk-lsp', "Field 'saved' should be declared with [], e.g., 'scalar saved[]'"],
+        ['qcc', 'scalar saved;']
+    ]);
+});
+
+for (const timing of ['before', 'after']) {
+    test(`silent restoration retains clangd when hover settings arrive ${timing} qcc exits`, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const qcc = savedCompiler(f);
+        fs.writeFileSync(path.join(f.root, '.comphy-basilisk'), JSON.stringify({ clangd: { diagnosticsMode: 'all' } }));
+        const { client, open } = await navigationClient(t, { f, qcc, deferScopedConfiguration: true, immediateHover: true });
+        const textDocument = open('scalar old;\n');
+        const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === textDocument.uri;
+        const answer = m => client.send({ id: m.id, result: [{}] });
+        const initial = await client.receive(scoped);
+        const sent = m => m.params?.message === 'native diagnostics sent';
+        await client.receive(sent);
+        answer(initial);
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri;
+        const native = m => m.params.diagnostics.filter(d => d.source === 'clangd').map(d => d.message);
+        const warnings = ['unknown type name event', 'ordinary warning'];
+        const first = await client.receive(m => published(m) && native(m).length &&
+            m.params.diagnostics.some(d => d.message === 'scalar old;'));
+        assert.deepEqual(native(first), warnings);
+        const { text, release } = await holdSavedCheck(f, client, qcc);
+        await client.receive(m => m.params?.message === 'released on save');
+        fs.unlinkSync(f.document);
+        client.send({ id: 10, method: 'textDocument/hover', params: { textDocument, position: { line: 0, character: 2 } } });
+        const missing = await client.receive(m => scoped(m) && m !== initial);
+        const answerHover = async () => {
+            answer(missing);
+            await client.receive(m => m.id === 10 && !m.method);
+        };
+        if (timing === 'before') await answerHover();
+        fs.writeFileSync(f.document, text);
+        await release();
+        const barrier = async id => {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            await client.receive(m => m.id === id && !m.method);
+        };
+        await barrier(11);
+        if (timing === 'after') {
+            await answerHover();
+            await barrier(12);
+        }
+        const fresh = client.received.find(m => scoped(m) && m !== initial && m !== missing);
+        if (fresh) {
+            answer(fresh);
+            await barrier(13);
+        }
+        assert.equal(client.received.filter(sent).length, 1);
+        assert.equal(client.received.some(m => m.params?.message === 'native hover received'), false);
+        const last = client.received.filter(published).at(-1);
+        assert.deepEqual(last.params.diagnostics.filter(d => d.source !== 'clangd').map(d => [d.source, d.message]), [
+            ['basilisk-lsp', "Field 'saved' should be declared with [], e.g., 'scalar saved[]'"],
+            ['qcc', 'scalar saved;']
+        ]);
+        assert.deepEqual(native(last), warnings);
+    });
+}
