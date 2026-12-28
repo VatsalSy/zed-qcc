@@ -646,7 +646,7 @@ index 8d9b380..e22b416 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..806c2bc 100644
+index 86541d9..20a905a 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -654,7 +654,7 @@ index 86541d9..806c2bc 100644
  const basiliskDetect_1 = require("./basiliskDetect");
  const projectConfig_1 = require("./projectConfig");
 +const { resolveExecutableOnPath } = require("./pathUtils");
-+const { createPolicy, openDocument, DiagnosticCache } = require("./local-policy");
++const { createPolicy, filePath: localFilePath, openDocument, DiagnosticCache } = require("./local-policy");
 +const toolPolicy = createPolicy(process.env);
  // Create connection and document manager
  const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
@@ -1340,7 +1340,7 @@ index 86541d9..806c2bc 100644
      if (compileCommandsDir) {
          args.push(`--compile-commands-dir=${compileCommandsDir}`);
      }
-@@ -509,81 +631,108 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -509,81 +631,122 @@ async function ensureClangd(settings, qccAvailable) {
              ...settings.clangd,
              fallbackFlags
          }
@@ -1463,39 +1463,53 @@ index 86541d9..806c2bc 100644
      clangdDiagnostics.clear();
 -    clangdDiagnosticsGeneration.clear();
 +    if (client) await client.stop();
++}
++// A settings notification invalidates the current permission immediately.
++// Only a completed refresh can authorise replay, requests or further edits.
++function clangdReady() {
++    return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
++}
++function coversWorkspace(external) {
++    const roots = nativeRoots();
++    if (!roots.every(root => clangdRoots.has(root))) return false;
++    // A system header opened outside the project need not be sent to
++    // clangd. An unsaved or excluded project buffer needs the local index.
++    for (const doc of documents.all()) {
++        if (syncedWithClangd(doc)) continue;
++        const location = toolPolicy.externalLocation(doc.uri, roots);
++        if (!location) return false;
++        if (external) {
++            // clangd can resolve the directory but keep the file link name.
++            // Use only the three paths known from this open header.
++            const file = localFilePath(doc.uri);
++            const { directory, target } = location;
++            external.set(file, target);
++            external.set(path.join(directory, path.basename(file)), target);
++            external.set(target, target);
++        }
++    }
++    return true;
  }
 -function shouldProxyToClangd(settings) {
 -    return (settings.clangd.enabled &&
 -        settings.clangd.mode === 'proxy' &&
 -        clangdClient !== null &&
 -        clangdClient.isReady());
-+// A settings notification invalidates the current permission immediately.
-+// Only a completed refresh can authorise replay, requests or further edits.
-+function clangdReady() {
-+    return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
- }
--async function collectLocalDiagnostics(document, settings, trigger) {
-+function coversWorkspace() {
-+    const roots = nativeRoots();
-+    if (!roots.every(root => clangdRoots.has(root))) return false;
-+    // A system header opened outside the project need not be sent to
-+    // clangd. An unsaved or excluded project buffer needs the local index.
-+    return documents.all().every(doc => syncedWithClangd(doc) || toolPolicy.isExternalDocument(doc.uri, roots));
-+}
 +
-+function shouldProxyToClangd(settings, uri = null) {
++function shouldProxyToClangd(settings, uri = null, external) {
 +    const mode = settings.clangd.mode;
 +    if (!clangdReady() || !nativeToolsAllowed() || !settings.clangd.enabled ||
 +        (mode !== 'proxy' && mode !== 'augment')) return false;
-+    if (!uri) return coversWorkspace();
++    if (!uri) return coversWorkspace(external);
 +    const doc = documents.get(uri);
 +    return doc && syncedWithClangd(doc);
-+}
+ }
+-async function collectLocalDiagnostics(document, settings, trigger) {
 +async function collectLocalDiagnostics(uri, text, settings, trigger) {
      const diagnostics = [];
      const runOnType = settings.diagnosticsOnType;
      const runOnSave = settings.diagnosticsOnSave;
-@@ -591,15 +740,17 @@ async function collectLocalDiagnostics(document, settings, trigger) {
+@@ -591,15 +754,17 @@ async function collectLocalDiagnostics(document, settings, trigger) {
          (trigger === 'change' && runOnType) ||
          (trigger === 'save' && runOnSave);
      if (runQuick) {
@@ -1516,7 +1530,7 @@ index 86541d9..806c2bc 100644
              diagnostics.push(...compilerDiagnostics);
          }
          catch (error) {
-@@ -609,8 +760,15 @@ async function collectLocalDiagnostics(document, settings, trigger) {
+@@ -609,8 +774,15 @@ async function collectLocalDiagnostics(document, settings, trigger) {
      }
      return diagnostics;
  }
@@ -1534,7 +1548,7 @@ index 86541d9..806c2bc 100644
      const local = localDiagnostics.get(uri) || [];
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
-@@ -637,50 +795,59 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +809,59 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1631,7 +1645,7 @@ index 86541d9..806c2bc 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +881,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +895,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -1677,7 +1691,7 @@ index 86541d9..806c2bc 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +905,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +919,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -1686,7 +1700,7 @@ index 86541d9..806c2bc 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +992,70 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1006,70 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -1700,7 +1714,7 @@ index 86541d9..806c2bc 100644
 -    if (!shouldProxyToClangd(settings)) {
 -        return basiliskItems;
 -    }
-+async function requestClangd(method, params) {
++async function requestClangd(method, params, external) {
 +    const uri = params.textDocument?.uri;
 +    const client = clangdClient;
 +    const generation = workspaceGeneration;
@@ -1713,7 +1727,7 @@ index 86541d9..806c2bc 100644
 +    const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
 +    const config = uri ? getDocumentSettings(uri) : null;
 +    const settings = config ? await config : globalSettings;
-+    const current = () => {
++    const current = (paths) => {
 +        // A revoked or replaced client can fall back to the unchanged
 +        // document. Never look up an old position in a different edit.
 +        if ((uri && (documents.get(uri) !== document || document.version !== version)) ||
@@ -1724,7 +1738,7 @@ index 86541d9..806c2bc 100644
 +        // the text version. Check the same promise on both sides of the RPC.
 +        if (uri && (!requestedRoot || clangdDocuments.get(uri) !== sent || documentSettings.get(uri)?.root !== requestedRoot ||
 +            !currentSettings(uri, config))) return false;
-+        return client === clangdClient && shouldProxyToClangd(settings, uri);
++        return client === clangdClient && shouldProxyToClangd(settings, uri, paths);
 +    };
 +    if (!current()) return undefined;
 +    let result;
@@ -1737,7 +1751,7 @@ index 86541d9..806c2bc 100644
 -        return basiliskItems;
 +        result = undefined;
      }
-+    return current() ? result : undefined;
++    return current(external) ? result : undefined;
 +}
 +
 +connection.onCompletion(async (params) => {
@@ -1773,7 +1787,7 @@ index 86541d9..806c2bc 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1080,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1094,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -1805,7 +1819,7 @@ index 86541d9..806c2bc 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1102,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1116,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -1836,7 +1850,7 @@ index 86541d9..806c2bc 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1125,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1139,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -1868,7 +1882,7 @@ index 86541d9..806c2bc 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1143,36 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1157,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -1902,25 +1916,28 @@ index 86541d9..806c2bc 100644
 -        }
 -        catch {
 -            // Fall back to Basilisk symbols.
-+    const result = await requestClangd('workspace/symbol', params);
-+    const native = Array.isArray(result) ? result : [];
-+    const roots = nativeRoots();
-+    const external = new Set();
-+    if (native.length) {
-+        for (const doc of documents.all()) {
-+            if (toolPolicy.isExternalDocument(doc.uri, roots)) external.add(doc.uri);
-         }
+-        }
 -    }
 -    const symbols = symbolIndex.findSymbols(params.query);
 -    return symbols.map(s => ({
-+        if (!external.size) return native;
-+    }
-+    // Supplement native project results with matches from open external
-+    // files locally, without sending those files to the native process.
-+    const key = symbol => JSON.stringify([symbol.name, symbol.location?.uri, symbol.location?.range?.start?.line]);
-+    const existing = new Set(native.map(key));
-+    const matches = symbolIndex.findSymbols(params.query)
-+        .filter(s => !native.length || (external.has(s.location.uri) && !existing.has(key(s))));
++    const external = new Map();
++    const result = await requestClangd('workspace/symbol', params, external);
++    const native = Array.isArray(result) ? result : [];
++    if (native.length && !external.size) return native;
++    // Decode equivalent URIs locally. Only files already classified as open
++    // and external can supplement the native list.
++    const key = symbol => {
++        const target = external.get(localFilePath(symbol.location?.uri));
++        return target && JSON.stringify([symbol.name, target, symbol.location?.range?.start?.line]);
++    };
++    const seen = new Set(native.map(key));
++    const matches = symbolIndex.findSymbols(params.query).filter(symbol => {
++        if (!native.length) return true;
++        const identity = key(symbol);
++        if (!identity || seen.has(identity)) return false;
++        seen.add(identity);
++        return true;
++    });
 +    return native.concat(matches.map(s => ({
          name: s.name,
          kind: s.kind,
@@ -1931,7 +1948,7 @@ index 86541d9..806c2bc 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1239,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1255,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');
@@ -1939,10 +1956,24 @@ index 86541d9..806c2bc 100644
 \ No newline at end of file
 +//# sourceMappingURL=server.js.map
 diff --git a/lsp/symbols.js b/lsp/symbols.js
-index 2cd42b0..08a0ae8 100644
+index 2cd42b0..78fe018 100644
 --- a/lsp/symbols.js
 +++ b/lsp/symbols.js
-@@ -89,13 +89,15 @@ function extractSymbols(document) {
+@@ -79,6 +79,13 @@ class SymbolIndex {
+     }
+ }
+ exports.SymbolIndex = SymbolIndex;
++// The mask and the original line have identical offsets. Keep inline
++// parameter comments in the displayed signature, not the masking spaces.
++function parameterText(source, masked, match) {
++    const start = masked.indexOf('(') + 1;
++    return source.slice(start, start + match.length).trim();
++}
++
+ /**
+  * Extract symbols from a document
+  */
+@@ -89,13 +96,15 @@ function extractSymbols(document) {
      // Track brace depth for scope
      let braceDepth = 0;
      let currentContainer = null;
@@ -1960,7 +1991,7 @@ index 2cd42b0..08a0ae8 100644
          let escaped = false;
          for (let i = 0; i < line.length; i++) {
              const char = line[i];
-@@ -118,6 +120,7 @@ function extractSymbols(document) {
+@@ -118,6 +127,7 @@ function extractSymbols(document) {
                  }
                  if (char === '/' && nextChar === '*') {
                      inBlockComment = true;
@@ -1968,7 +1999,7 @@ index 2cd42b0..08a0ae8 100644
                      i++; // skip next char
                      continue;
                  }
-@@ -125,11 +128,13 @@ function extractSymbols(document) {
+@@ -125,11 +135,13 @@ function extractSymbols(document) {
              // Check for block comment end
              if (inBlockComment && char === '*' && nextChar === '/') {
                  inBlockComment = false;
@@ -1982,7 +2013,7 @@ index 2cd42b0..08a0ae8 100644
                  continue;
              }
              // Handle string delimiters
-@@ -155,11 +160,12 @@ function extractSymbols(document) {
+@@ -155,11 +167,12 @@ function extractSymbols(document) {
                  }
              }
          }
@@ -1993,11 +2024,39 @@ index 2cd42b0..08a0ae8 100644
          if (eventMatch) {
              const documentation = extractDocComment(lines, lineNum);
 -            const symbol = createSymbol(eventMatch[1], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[2].trim()})`, lineNum, eventMatch.index, line.length, documentation);
-+            const symbol = createSymbol(eventMatch[2], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[3].trim()})`, lineNum, eventMatch[1].length, line.length, documentation);
++            const symbol = createSymbol(eventMatch[2], vscode_languageserver_1.SymbolKind.Event, `event (${parameterText(lines[lineNum], line, eventMatch[3])})`, lineNum, eventMatch[1].length, line.length, documentation);
              symbols.push(symbol);
              currentContainer = symbol;
              continue;
-@@ -426,4 +432,4 @@ function findReferences(document, symbolName) {
+@@ -169,11 +182,11 @@ function extractSymbols(document) {
+         if (funcMatch && !isKeyword(funcMatch[2])) {
+             const returnType = funcMatch[1];
+             const funcName = funcMatch[2];
+-            const params = funcMatch[3];
++            const params = parameterText(lines[lineNum], line, funcMatch[3]);
+             // Skip if it looks like a foreach or control statement
+             if (!basiliskLanguage_1.CONTROL_KEYWORDS.includes(funcName)) {
+                 const documentation = extractDocComment(lines, lineNum);
+-                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params.trim()})`, lineNum, 0, line.length, documentation);
++                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params})`, lineNum, 0, line.length, documentation);
+                 symbols.push(symbol);
+                 currentContainer = symbol;
+             }
+@@ -237,8 +250,11 @@ function extractSymbols(document) {
+                     closingLine = j;
+                     const closingMatch = /}\s*(\w+)\s*;/.exec(lines[j]);
+                     if (closingMatch) {
+-                        const symbol = createSymbol(closingMatch[1], vscode_languageserver_1.SymbolKind.Struct, 'typedef struct', lineNum, 0, line.length, documentation);
+-                        // Set range to include entire struct
++                        const name = closingMatch[1];
++                        const column = lines[j].indexOf(name, closingMatch.index + 1);
++                        const symbol = createSymbol(name, vscode_languageserver_1.SymbolKind.Struct,
++                            'typedef struct', closingLine, column, lines[closingLine].length, documentation);
++                        // Navigation selects the name, while the outline spans the declaration.
+                         symbol.range = vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(lineNum, 0), vscode_languageserver_1.Position.create(closingLine, lines[closingLine].length));
+                         symbols.push(symbol);
+                     }
+@@ -426,4 +442,4 @@ function findReferences(document, symbolName) {
  function escapeRegex(str) {
      return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  }

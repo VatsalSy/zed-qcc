@@ -53,7 +53,7 @@ const clangdConfig_1 = require("./clangdConfig");
 const basiliskDetect_1 = require("./basiliskDetect");
 const projectConfig_1 = require("./projectConfig");
 const { resolveExecutableOnPath } = require("./pathUtils");
-const { createPolicy, openDocument, DiagnosticCache } = require("./local-policy");
+const { createPolicy, filePath: localFilePath, openDocument, DiagnosticCache } = require("./local-policy");
 const toolPolicy = createPolicy(process.env);
 // Create connection and document manager
 const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
@@ -716,19 +716,33 @@ async function stopClangd() {
 function clangdReady() {
     return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
 }
-function coversWorkspace() {
+function coversWorkspace(external) {
     const roots = nativeRoots();
     if (!roots.every(root => clangdRoots.has(root))) return false;
     // A system header opened outside the project need not be sent to
     // clangd. An unsaved or excluded project buffer needs the local index.
-    return documents.all().every(doc => syncedWithClangd(doc) || toolPolicy.isExternalDocument(doc.uri, roots));
+    for (const doc of documents.all()) {
+        if (syncedWithClangd(doc)) continue;
+        const location = toolPolicy.externalLocation(doc.uri, roots);
+        if (!location) return false;
+        if (external) {
+            // clangd can resolve the directory but keep the file link name.
+            // Use only the three paths known from this open header.
+            const file = localFilePath(doc.uri);
+            const { directory, target } = location;
+            external.set(file, target);
+            external.set(path.join(directory, path.basename(file)), target);
+            external.set(target, target);
+        }
+    }
+    return true;
 }
 
-function shouldProxyToClangd(settings, uri = null) {
+function shouldProxyToClangd(settings, uri = null, external) {
     const mode = settings.clangd.mode;
     if (!clangdReady() || !nativeToolsAllowed() || !settings.clangd.enabled ||
         (mode !== 'proxy' && mode !== 'augment')) return false;
-    if (!uri) return coversWorkspace();
+    if (!uri) return coversWorkspace(external);
     const doc = documents.get(uri);
     return doc && syncedWithClangd(doc);
 }
@@ -992,7 +1006,7 @@ function mergeHovers(primary, secondary) {
     }
     return combined;
 }
-async function requestClangd(method, params) {
+async function requestClangd(method, params, external) {
     const uri = params.textDocument?.uri;
     const client = clangdClient;
     const generation = workspaceGeneration;
@@ -1005,7 +1019,7 @@ async function requestClangd(method, params) {
     const requestedRoot = uri && toolPolicy.rootForDocument(uri, nativeRoots());
     const config = uri ? getDocumentSettings(uri) : null;
     const settings = config ? await config : globalSettings;
-    const current = () => {
+    const current = (paths) => {
         // A revoked or replaced client can fall back to the unchanged
         // document. Never look up an old position in a different edit.
         if ((uri && (documents.get(uri) !== document || document.version !== version)) ||
@@ -1016,7 +1030,7 @@ async function requestClangd(method, params) {
         // the text version. Check the same promise on both sides of the RPC.
         if (uri && (!requestedRoot || clangdDocuments.get(uri) !== sent || documentSettings.get(uri)?.root !== requestedRoot ||
             !currentSettings(uri, config))) return false;
-        return client === clangdClient && shouldProxyToClangd(settings, uri);
+        return client === clangdClient && shouldProxyToClangd(settings, uri, paths);
     };
     if (!current()) return undefined;
     let result;
@@ -1026,7 +1040,7 @@ async function requestClangd(method, params) {
     catch {
         result = undefined;
     }
-    return current() ? result : undefined;
+    return current(external) ? result : undefined;
 }
 
 connection.onCompletion(async (params) => {
@@ -1151,22 +1165,24 @@ connection.onDocumentSymbol(async (params) => {
  * Workspace symbols handler
  */
 connection.onWorkspaceSymbol(async (params) => {
-    const result = await requestClangd('workspace/symbol', params);
+    const external = new Map();
+    const result = await requestClangd('workspace/symbol', params, external);
     const native = Array.isArray(result) ? result : [];
-    const roots = nativeRoots();
-    const external = new Set();
-    if (native.length) {
-        for (const doc of documents.all()) {
-            if (toolPolicy.isExternalDocument(doc.uri, roots)) external.add(doc.uri);
-        }
-        if (!external.size) return native;
-    }
-    // Supplement native project results with matches from open external
-    // files locally, without sending those files to the native process.
-    const key = symbol => JSON.stringify([symbol.name, symbol.location?.uri, symbol.location?.range?.start?.line]);
-    const existing = new Set(native.map(key));
-    const matches = symbolIndex.findSymbols(params.query)
-        .filter(s => !native.length || (external.has(s.location.uri) && !existing.has(key(s))));
+    if (native.length && !external.size) return native;
+    // Decode equivalent URIs locally. Only files already classified as open
+    // and external can supplement the native list.
+    const key = symbol => {
+        const target = external.get(localFilePath(symbol.location?.uri));
+        return target && JSON.stringify([symbol.name, target, symbol.location?.range?.start?.line]);
+    };
+    const seen = new Set(native.map(key));
+    const matches = symbolIndex.findSymbols(params.query).filter(symbol => {
+        if (!native.length) return true;
+        const identity = key(symbol);
+        if (!identity || seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+    });
     return native.concat(matches.map(s => ({
         name: s.name,
         kind: s.kind,

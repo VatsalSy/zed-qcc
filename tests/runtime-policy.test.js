@@ -817,6 +817,7 @@ echo 'input.c:1:1: warning: compiled' >&2
 
 async function navigationClient(t, {
     holdReferences = false, deferScopedConfiguration = false, immediateHover = false, unversioned = false,
+    workspaceSymbols,
     qcc = '', f = fixture(t), configuration, roots = [f.root]
 } = {}) {
     const clangd = path.join(f.tmp, 'clangd');
@@ -901,7 +902,7 @@ reader.listen(async ({ id, method, params }) => {
         'textDocument/references': [location],
         'textDocument/hover': { contents: 'native_only' },
         'textDocument/documentSymbol': [{ name: 'native_only', kind: 12, range, selectionRange: range }],
-        'workspace/symbol': [{ name: 'native_only', kind: 12, location }]
+        'workspace/symbol': ${JSON.stringify(workspaceSymbols || null)} || [{ name: 'native_only', kind: 12, location }]
     };
     if (${immediateHover} && method === 'textDocument/hover') {
         await log('native hover received');
@@ -2238,4 +2239,80 @@ test('commented events cannot reappear as functions in the outline or workspace'
     assert.deepEqual(outline.map(s => s.name), ['real']);
     assert.deepEqual(workspace.map(s => s.name), ['real']);
     assert.deepEqual(outline[0].selectionRange.start, { line: 6, character: 17 });
+});
+
+test('workspace search identifies external header aliases without losing distinct matches', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX directory link');
+    const f = fixture(t);
+    const alias = path.join(f.tmp, 'headers');
+    fs.symlinkSync(f.sibling, alias, 'dir');
+    const filename = 'drop(1)+x.h';
+    const line = n => ({ start: { line: n, character: 4 }, end: { line: n, character: 9 } });
+    const nativeUri = f.uri(path.join(fs.realpathSync(f.sibling), filename)).replace('(1)+', '%281%29%2B');
+    const workspaceSymbols = [0, 4].map(n => ({
+        name: 'value', kind: 13, location: { uri: nativeUri, range: line(n) }
+    }));
+    const { client, open } = await navigationClient(t, { f, immediateHover: true, workspaceSymbols });
+    const active = open('int active;\n');
+    await client.receive(m => m.params?.message === 'native open ' + active.uri);
+    const linked = open('int value;\nint other;\n', path.join(alias, filename));
+    const separate = open('int value;\n', f.other);
+    client.send({ id: 10, method: 'workspace/symbol', params: { query: '' } });
+    const reply = await client.receive(m => m.id === 10 && !m.method);
+    assert.deepEqual(reply.result.map(s => [s.name, s.location.uri, s.location.range.start.line]), [
+        ['value', nativeUri, 0], ['value', nativeUri, 4], ['other', linked.uri, 1], ['value', separate.uri, 0]
+    ]);
+    const opened = client.received.map(m => m.params?.message).filter(msg => msg?.startsWith('native open '));
+    assert.deepEqual(opened, ['native open ' + active.uri]);
+});
+
+test('parameter comments keep their original spacing in live symbol details', () => {
+    const { SymbolIndex } = require('../lsp/symbols');
+    const index = new SymbolIndex();
+    const body = [
+        'double area (double r /* radius */, double h) {',
+        '}',
+        '/* (example) */ event collect (t += 1 /* cadence */) {',
+        '}'
+    ].join('\n');
+    const symbols = index.indexDocument({ uri: 'untitled:example', getText: () => body });
+    assert.deepEqual(symbols.map(s => s.detail), [
+        'double area(double r /* radius */, double h)', 'event (t += 1 /* cadence */)'
+    ]);
+    assert.equal(symbols[1].selectionRange.start.character, body.split('\n')[2].indexOf('collect'));
+});
+
+test('a linked header and a multiline typedef keep their native name locations', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX links');
+    const f = fixture(t);
+    const headers = path.join(f.tmp, 'headers');
+    const alias = path.join(f.tmp, 'alias');
+    fs.mkdirSync(headers);
+    fs.symlinkSync(headers, alias, 'dir');
+    const link = path.join(headers, 'linked.h');
+    fs.symlinkSync(f.other, link);
+    const canonical = f.uri(path.join(fs.realpathSync(headers), 'linked.h'));
+    const editorPath = path.join(alias, 'linked.h');
+    const range = (line, start, length) => ({
+        start: { line, character: start }, end: { line, character: start + length }
+    });
+    const workspaceSymbols = [
+        { name: 'flag', kind: 13, location: { uri: canonical, range: range(0, 4, 4) } },
+        { name: 'Pair', kind: 23, location: { uri: canonical, range: range(4, 4, 4) } }
+    ];
+    const { client, open } = await navigationClient(t, { f, immediateHover: true, workspaceSymbols });
+    const active = open('int main(void);\n');
+    await client.receive(m => m.params?.message === 'native open ' + active.uri);
+    const textDocument = open('int flag;\ntypedef struct {\n    int a;\n    int b;\n}   Pair;\n', editorPath);
+    client.send({ id: 10, method: 'workspace/symbol', params: { query: '' } });
+    client.send({ id: 11, method: 'textDocument/documentSymbol', params: { textDocument } });
+    const search = (await client.receive(m => m.id === 10 && !m.method)).result;
+    const outline = (await client.receive(m => m.id === 11 && !m.method)).result;
+    const pair = outline.find(s => s.name === 'Pair');
+    assert.deepEqual({ names: search.map(s => s.name), selection: pair.selectionRange }, {
+        names: ['flag', 'Pair'], selection: range(4, 4, 4)
+    });
+    assert.deepEqual(search, workspaceSymbols);
+    assert.deepEqual(pair.range, { start: { line: 1, character: 0 }, end: { line: 4, character: 9 } });
+    assert.equal(client.received.some(m => m.params?.message === 'native open ' + textDocument.uri), false);
 });

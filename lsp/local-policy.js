@@ -89,9 +89,9 @@ function createPolicy(env) {
     }
     // Only a known, wholly external file is outside the workspace search
     // obligation. Missing files and links crossing the boundary stay local.
-    function isExternalDocument(uri, roots) {
+    function externalLocation(uri, roots) {
         const entry = inspectLocation(uri, roots);
-        return !!entry && !entry.root && !entry.targetRoot;
+        return entry && !entry.root && !entry.targetRoot ? entry : null;
     }
     function rootForDocument(uri, roots) {
         return documentLocation(uri, roots)?.root ?? null;
@@ -101,7 +101,7 @@ function createPolicy(env) {
         allowsDocument: (uri, roots) => rootForDocument(uri, roots) !== null,
         approvedRoots,
         documentLocation,
-        isExternalDocument,
+        externalLocation,
         rootForPath,
         rootForDocument,
         installedBasilisk,
@@ -140,4 +140,4 @@ class DiagnosticCache {
     }
 }
 
-module.exports = { createPolicy, contains, openDocument, DiagnosticCache };
+module.exports = { createPolicy, contains, filePath, openDocument, DiagnosticCache };
