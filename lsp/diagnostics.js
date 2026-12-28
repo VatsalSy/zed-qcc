@@ -192,6 +192,27 @@ function createDiagnostic(parsed) {
         message: parsed.message
     };
 }
+// LSP exit can terminate Node before a pending diagnostic reaches finally.
+// Track only private directories created here, never scan the temp root.
+const activeChecks = new Map();
+function cleanupCheck(dir, logger) {
+    activeChecks.delete(dir);
+    try {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+    catch (error) {
+        logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
+    }
+}
+process.once('exit', () => {
+    for (const [dir, child] of activeChecks) {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch { /* The compiler may have exited. */ }
+        }
+        cleanupCheck(dir);
+    }
+});
+
 function missingCompiler(program) {
     return {
         range: vscode_languageserver_1.Range.create(0, 0, 0, 1),
@@ -252,7 +273,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         // Run qcc
         const result = await runCommand(resolvedQccPath, args, {
             env,
-            cwd: tempDir
+            cwd: tempDir,
+            onSpawn: child => activeChecks.set(tempDir, child)
         });
         // Parse output
         const allOutput = result.stderr + result.stdout;
@@ -281,14 +303,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         }
     }
     finally {
-        if (tempDir) {
-            try {
-                fs.rmSync(tempDir, { recursive: true, force: true });
-            }
-            catch (error) {
-                logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
-            }
-        }
+        if (tempDir) cleanupCheck(tempDir, logger);
     }
     return diagnostics;
 }
@@ -307,6 +322,7 @@ function runCommand(command, args, options) {
             reject(error);
             return;
         }
+        options.onSpawn?.(process);
         let stdout = '';
         let stderr = '';
         const timer = setTimeout(() => {

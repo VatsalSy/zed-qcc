@@ -509,3 +509,56 @@ test('augment mode keeps fallback providers when native access changes', async t
     assert.equal(result.capabilities.workspaceSymbolProvider, true);
     assert.equal(result.capabilities.semanticTokensProvider.full, true);
 });
+
+test('shutdown removes the active compiler input only', { timeout: 12000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const other = path.join(f.tmp, 'basilisk-qcc-unrelated');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'input.c'), 'untouched');
+    const compiler = path.join(f.tmp, 'compiler');
+    const started = path.join(f.tmp, 'started');
+    fs.writeFileSync(compiler, `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+{ echo "$$"; pwd -P; } > "$STAMP.tmp"
+mv "$STAMP.tmp" "$STAMP"
+exec /bin/sleep 8
+`, { mode: 0o700 });
+    const client = makeClient(t, { ...process.env, STAMP: started,
+        TMPDIR: f.tmp, BASILISK_QCC_TRUSTED_ROOTS: f.root,
+        BASILISK_QCC_PATH: compiler, BASILISK_CLANGD_PATH: '' });
+    client.send({ id: 1, method: 'initialize', params: { rootUri: f.uri(f.root), capabilities: {} } });
+    await client.receive(m => m.id === 1 && !m.method);
+    client.send({ method: 'initialized', params: {} });
+    client.send({ method: 'textDocument/didOpen', params: {
+        textDocument: { uri: f.uri(f.document), version: 1, languageId: 'c', text: 'int sample;\n' }
+    } });
+    for (let i = 0; i < 200 && !fs.existsSync(started); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const [pidText, active] = fs.readFileSync(started, 'utf8').trim().split('\n');
+    const pid = Number(pidText);
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    const running = () => {
+        try {
+            return process.kill(pid, 0); // Existence probe only.
+        } catch (error) {
+            if (error.code === 'ESRCH') return false;
+            throw error;
+        }
+    };
+    assert.equal(path.dirname(active), fs.realpathSync(f.tmp));
+    assert.equal(fs.readFileSync(path.join(active, 'input.c'), 'utf8'), 'int sample;\n');
+    client.send({ id: 2, method: 'shutdown', params: null });
+    await client.receive(m => m.id === 2 && !m.method);
+    assert.equal(running(), true);
+    const done = once(client.proc, 'exit');
+    client.send({ method: 'exit', params: null });
+    assert.deepEqual(await done, [0, null]);
+    for (let i = 0; i < 100 && running(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(running(), false);
+    assert.equal(fs.existsSync(active), false);
+    assert.equal(fs.readFileSync(path.join(other, 'input.c'), 'utf8'), 'untouched');
+});

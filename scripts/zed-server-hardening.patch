@@ -253,7 +253,7 @@ index a65850a..0d4882c 100644
 \ No newline at end of file
 +//# sourceMappingURL=clangdConfig.js.map
 diff --git a/lsp/diagnostics.js b/lsp/diagnostics.js
-index d41a2c9..be41604 100644
+index d41a2c9..497c9fa 100644
 --- a/lsp/diagnostics.js
 +++ b/lsp/diagnostics.js
 @@ -51,6 +51,7 @@ const path = __importStar(require("path"));
@@ -306,10 +306,31 @@ index d41a2c9..be41604 100644
  /**
   * Create a Diagnostic from parsed error
   */
-@@ -182,6 +192,14 @@ function createDiagnostic(parsed) {
+@@ -182,6 +192,35 @@ function createDiagnostic(parsed) {
          message: parsed.message
      };
  }
++// LSP exit can terminate Node before a pending diagnostic reaches finally.
++// Track only private directories created here, never scan the temp root.
++const activeChecks = new Map();
++function cleanupCheck(dir, logger) {
++    activeChecks.delete(dir);
++    try {
++        fs.rmSync(dir, { recursive: true, force: true });
++    }
++    catch (error) {
++        logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
++    }
++}
++process.once('exit', () => {
++    for (const [dir, child] of activeChecks) {
++        if (child.pid && child.exitCode === null && child.signalCode === null) {
++            try { child.kill('SIGKILL'); } catch { /* The compiler may have exited. */ }
++        }
++        cleanupCheck(dir);
++    }
++});
++
 +function missingCompiler(program) {
 +    return {
 +        range: vscode_languageserver_1.Range.create(0, 0, 0, 1),
@@ -321,7 +342,7 @@ index d41a2c9..be41604 100644
  /**
   * Run qcc to check for syntax errors
   */
-@@ -190,25 +208,17 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+@@ -190,25 +229,17 @@ async function runDiagnostics(documentUri, content, settings, logger) {
          return [];
      }
      const diagnostics = [];
@@ -356,7 +377,14 @@ index d41a2c9..be41604 100644
          // Build qcc command. Use the basename and run from the temp directory so
          // qcc can generate its intermediate -cpp.c file alongside the input.
          const args = [
-@@ -247,14 +257,10 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+@@ -242,19 +273,16 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+         // Run qcc
+         const result = await runCommand(resolvedQccPath, args, {
+             env,
+-            cwd: tempDir
++            cwd: tempDir,
++            onSpawn: child => activeChecks.set(tempDir, child)
+         });
          // Parse output
          const allOutput = result.stderr + result.stdout;
          const parsedDiagnostics = parseGccOutput(allOutput);
@@ -374,7 +402,7 @@ index d41a2c9..be41604 100644
                  const diagnostic = createDiagnostic(parsed);
                  diagnostics.push(diagnostic);
                  if (diagnostics.length >= settings.maxNumberOfProblems) {
-@@ -266,13 +272,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+@@ -266,13 +294,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
      catch (error) {
          // If qcc is not found or fails, add a diagnostic
          const err = error;
@@ -390,25 +418,28 @@ index d41a2c9..be41604 100644
          }
          else if (logger) {
              const message = err?.message ? err.message : String(error);
-@@ -280,13 +281,12 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+@@ -280,15 +303,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
          }
      }
      finally {
 -        // Clean up temp file
 -        if (tempFile && fs.existsSync(tempFile)) {
-+        if (tempDir) {
-             try {
+-            try {
 -                fs.unlinkSync(tempFile);
-+                fs.rmSync(tempDir, { recursive: true, force: true });
-             }
+-            }
 -            catch {
 -                // Ignore cleanup errors
-+            catch (error) {
-+                logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
-             }
-         }
+-            }
+-        }
++        if (tempDir) cleanupCheck(tempDir, logger);
      }
-@@ -310,8 +310,12 @@ function runCommand(command, args, options) {
+     return diagnostics;
+ }
+@@ -307,11 +322,16 @@ function runCommand(command, args, options) {
+             reject(error);
+             return;
+         }
++        options.onSpawn?.(process);
          let stdout = '';
          let stderr = '';
          const timer = setTimeout(() => {
@@ -422,7 +453,7 @@ index d41a2c9..be41604 100644
          }, timeout);
          process.stdout?.on('data', (data) => {
              stdout += data.toString();
-@@ -423,4 +427,4 @@ async function getQccVersion(qccPath) {
+@@ -423,4 +443,4 @@ async function getQccVersion(qccPath) {
          return null;
      }
  }
