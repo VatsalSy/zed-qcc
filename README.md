@@ -71,6 +71,29 @@ in. This allowlist controls this extension's native tools, not Zed or other
 extensions. Do not approve a general directory that you use for untrusted
 downloads or checkouts. Changing the workspace folders rechecks the list.
 
+### Project settings for clangd
+
+To keep a workspace folder out of clangd, put `{"clangd":{"enabled":false}}`
+in its `.comphy-basilisk` file, or set `mode` to `"disabled"` in the same
+`clangd` object. A global preference cannot override this setting.
+Other approved folders can still use clangd. If any folder or open buffer
+opts out, workspace symbol searches use the local index of open buffers.
+
+For a nested project, the nearest configuration file within the workspace
+and Git search boundaries controls whether the server forwards its buffers.
+Directory links follow the physical directory. Put the opt-out in the target
+project if you open it through a directory link. For a link to an individual
+file, both the link directory and the target directory must permit forwarding.
+Other approved files can still include headers from these directories.
+
+Set the preference before opening the project. To change it during a session,
+stop the language server, edit the file and restart the server. A settings
+refresh or a file-change notification also reloads it, but the extension
+does not register its own file watch. An empty or unparseable configuration
+disables clangd for that project when read. Only the first error at each
+path produces a warning during a server session. After correcting the file,
+restart the server to reload the settings and reset the warnings.
+
 ## What is shipped
 
 The package uses committed JavaScript modules and Zed's extension WebAssembly
