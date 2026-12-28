@@ -71,6 +71,11 @@ function makeClient(t, env) {
             const size = Number(input.subarray(0, separator).toString().match(/Content-Length: (\d+)/i)?.[1]);
             if (!Number.isInteger(size) || input.length < separator + 4 + size) break;
             const message = JSON.parse(input.subarray(separator + 4, separator + 4 + size));
+            if (message.method === 'client/registerCapability') send({ id: message.id, result: null });
+            if (message.method === 'workspace/configuration') {
+                const result = message.params.items.map(() => ({ clangd: { enabled: true, mode: 'augment' } }));
+                send({ id: message.id, result });
+            }
             received.push(message);
             input = input.subarray(separator + 4 + size);
         }
@@ -385,4 +390,122 @@ test('an unversioned empty close does not consume a pending open', () => {
     cache.receive(1, [], settings, false);
     assert.equal(cache.receive(2, ['current'], settings), true);
     assert.deepEqual(cache.visible, ['current']);
+});
+
+test('first save opens a new file in clangd and loads local includes', { timeout: 15000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const f = fixture(t);
+    const file = path.join(f.root, 'new.c');
+    const uri = f.uri(file);
+    const config = { qcc: { includePaths: ['project-headers'] } };
+    fs.writeFileSync(path.join(f.root, '.comphy-basilisk'), JSON.stringify(config));
+    const clangd = path.join(f.tmp, 'clangd');
+    const qcc = path.join(f.tmp, 'qcc');
+    const stub = path.join(f.tmp, 'server.cjs');
+    const opened = path.join(f.tmp, 'opened.log');
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    fs.writeFileSync(clangd, `#!/bin/sh
+exec ${quote(process.execPath)} ${quote(stub)}
+`, { mode: 0o700 });
+    fs.writeFileSync(stub, `const rpc = require(${JSON.stringify(require.resolve('vscode-jsonrpc/node'))});
+const server = rpc.createMessageConnection(new rpc.StreamMessageReader(process.stdin),
+    new rpc.StreamMessageWriter(process.stdout));
+server.onRequest('initialize', () => ({ capabilities: {}, serverInfo: { name: 'fixture' } }));
+for (const name of ['didOpen', 'didChange', 'didSave', 'didClose']) {
+    server.onNotification('textDocument/' + name, params => {
+        const line = JSON.stringify({ name, params });
+        require('node:fs').appendFileSync(${JSON.stringify(opened)}, line + '\\n');
+        server.sendNotification('window/logMessage', { type: 3, message: 'fixture ' + name });
+    });
+}
+for (const name of ['textDocument/definition', 'textDocument/references',
+    'textDocument/documentSymbol', 'workspace/symbol']) {
+    server.onRequest(name, () => []);
+}
+server.onRequest('shutdown', () => null);
+server.onNotification('exit', () => process.exit(0));
+server.listen();
+`);
+    fs.writeFileSync(qcc, `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+for arg in "$@"; do
+    case "$arg" in */project-headers) echo 'input.c:1:1: warning: includes loaded' >&2;; esac
+done
+`, { mode: 0o700 });
+    const client = makeClient(t, { ...process.env, BASILISK_QCC_TRUSTED_ROOTS: f.root,
+        BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd });
+    client.send({ id: 1, method: 'initialize', params: {
+        rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
+    } });
+    await client.receive(m => m.id === 1);
+    client.send({ method: 'initialized', params: {} });
+    await client.receive(m => m.params?.message?.includes('clangd initialized (fixture)'));
+    const textDocument = { uri, languageId: 'c', version: 1, text: 'event init (t = 0) {\n}\n' };
+    client.send({ method: 'textDocument/didOpen', params: { textDocument } });
+    const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+    await client.receive(published);
+    assert.equal(fs.existsSync(opened), false);
+    fs.writeFileSync(file, textDocument.text);
+    client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+    await client.receive(m => published(m) && m.params.diagnostics.some(d => d.message === 'includes loaded'));
+    const reported = name => client.receive(m => m.params?.message === 'fixture ' + name);
+    await reported('didOpen');
+    // An empty clangd result must not mask the bundled Basilisk event.
+    const atEvent = { textDocument: { uri }, position: { line: 0, character: 7 } };
+    for (const [id, method, params] of [
+        [10, 'textDocument/definition', atEvent],
+        [11, 'textDocument/references', { ...atEvent, context: { includeDeclaration: true } }],
+        [12, 'textDocument/documentSymbol', { textDocument: { uri } }],
+        [13, 'workspace/symbol', { query: 'init' }]
+    ]) {
+        client.send({ id, method, params });
+        const reply = await client.receive(m => m.id === id && !m.method);
+        assert.ok(Array.isArray(reply.result) ? reply.result.length : reply.result?.uri === uri, method);
+    }
+    client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+    await reported('didSave');
+    const change = (version, text) => client.send({ method: 'textDocument/didChange', params: {
+        textDocument: { uri, version }, contentChanges: [{ text }]
+    } });
+    change(2, 'int next;\n');
+    await reported('didChange');
+    fs.unlinkSync(file);
+    change(3, 'int no_longer_allowed;\n');
+    await reported('didClose');
+    client.send({ id: 14, method: 'shutdown', params: null });
+    await client.receive(m => m.id === 14 && !m.method);
+    client.send({ method: 'exit', params: null });
+    assert.deepEqual(await once(client.proc, 'exit'), [0, null]);
+    const entries = fs.readFileSync(opened, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(entries.map(e => e.name), ['didOpen', 'didSave', 'didChange', 'didClose']);
+    assert.deepEqual(entries[0].params.textDocument, textDocument);
+    assert.deepEqual(entries[2].params.contentChanges, [{ text: 'int next;\n' }]);
+});
+
+test('a configured but missing compiler produces a warning', async t => {
+    const f = fixture(t);
+    const { defaultSettings, runDiagnostics } = require('../lsp/diagnostics');
+    const missing = path.join(f.tmp, 'missing');
+    const diagnostics = await runDiagnostics(f.uri(f.document), 'int n;', {
+        ...defaultSettings, qccPath: missing
+    });
+    assert.equal(diagnostics.length, 1);
+    assert.match(diagnostics[0].message, /qcc compiler not found/);
+    assert.equal(diagnostics[0].severity, 2);
+});
+
+test('augment mode keeps fallback providers when native access changes', async t => {
+    const f = fixture(t);
+    const client = makeClient(t, { ...process.env, BASILISK_QCC_TRUSTED_ROOTS: f.root,
+        BASILISK_CLANGD_PATH: process.execPath });
+    client.send({ id: 1, method: 'initialize', params: {
+        rootUri: f.uri(f.root), capabilities: { workspace: { workspaceFolders: true } },
+        initializationOptions: { basilisk: { clangd: { mode: 'augment' } } }
+    } });
+    const { result } = await client.receive(m => m.id === 1);
+    assert.equal(result.capabilities.definitionProvider, true);
+    assert.equal(result.capabilities.referencesProvider, true);
+    assert.equal(result.capabilities.documentSymbolProvider, true);
+    assert.equal(result.capabilities.workspaceSymbolProvider, true);
+    assert.equal(result.capabilities.semanticTokensProvider.full, true);
 });

@@ -192,6 +192,14 @@ function createDiagnostic(parsed) {
         message: parsed.message
     };
 }
+function missingCompiler(program) {
+    return {
+        range: vscode_languageserver_1.Range.create(0, 0, 0, 1),
+        severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
+        source: 'basilisk-lsp',
+        message: `qcc compiler not found at '${program}'. Set BASILISK_QCC_PATH in the Zed process environment.`
+    };
+}
 /**
  * Run qcc to check for syntax errors
  */
@@ -201,7 +209,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
     }
     const diagnostics = [];
     const resolvedQccPath = resolveQccPath(settings);
-    if (!resolvedQccPath) return [];
+    if (!resolvedQccPath) return settings.qccPath ? [missingCompiler(settings.qccPath)] : [];
     let tempDir = null;
     const originalPath = uriToFsPath(documentUri);
     const originalDir = path.dirname(originalPath);
@@ -264,13 +272,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
     catch (error) {
         // If qcc is not found or fails, add a diagnostic
         const err = error;
-        if (err.message.includes('ENOENT') || err.message.includes('not found')) {
-            diagnostics.push({
-                range: vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(0, 0), vscode_languageserver_1.Position.create(0, 1)),
-                severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
-                source: 'basilisk-lsp',
-                message: `qcc compiler not found at '${resolvedQccPath}'. Set BASILISK_QCC_PATH in the Zed process environment.`
-            });
+        if (err.code === 'ENOENT' && err.path === resolvedQccPath) {
+            diagnostics.push(missingCompiler(resolvedQccPath));
         }
         else if (logger) {
             const message = err?.message ? err.message : String(error);

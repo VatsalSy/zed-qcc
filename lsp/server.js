@@ -72,6 +72,7 @@ const completionContexts = new Map();
 let nextCompletionId = 0;
 // clangd integration
 let clangdClient = null;
+const clangdDocuments = new Map();
 let clangdConfigKey = null;
 const clangdDiagnostics = new Map();
 const localDiagnostics = new Map();
@@ -124,10 +125,8 @@ connection.onInitialize((params) => {
     const capabilities = params.capabilities;
     hasConfigurationCapability = !!(capabilities.workspace && !!capabilities.workspace.configuration);
     hasWorkspaceFolderCapability = !!(capabilities.workspace && !!capabilities.workspace.workspaceFolders);
-    const initOptions = params.initializationOptions;
-    const initClangdMode = initOptions?.basilisk?.clangd?.mode;
-    const disableCoreProviders = nativeToolsAllowed() &&
-        initClangdMode === 'augment' && Boolean(resolveExecutableOnPath(toolPolicy.clangdPath));
+    // Capabilities are static, but native access can change with the workspace.
+    // Keep the bundled providers available whenever clangd cannot handle a request.
     const result = {
         capabilities: {
             textDocumentSync: {
@@ -143,20 +142,15 @@ connection.onInitialize((params) => {
             // Hover
             hoverProvider: true,
             // Go to definition
-            definitionProvider: !disableCoreProviders,
+            definitionProvider: true,
             // Find references
-            referencesProvider: !disableCoreProviders,
+            referencesProvider: true,
             // Document symbols
-            documentSymbolProvider: !disableCoreProviders,
+            documentSymbolProvider: true,
             // Workspace symbols
-            workspaceSymbolProvider: !disableCoreProviders,
+            workspaceSymbolProvider: true,
             // Semantic tokens
-            semanticTokensProvider: disableCoreProviders
-                ? undefined
-                : {
-                    legend,
-                    full: true
-                }
+            semanticTokensProvider: { legend, full: true }
         }
     };
     if (hasWorkspaceFolderCapability) {
@@ -261,21 +255,22 @@ function getDocumentSettings(resource) {
     if (!hasConfigurationCapability) {
         return Promise.resolve(globalSettings);
     }
-    let result = documentSettings.get(resource);
-    if (!result) {
-        result = connection.workspace.getConfiguration({
-            scopeUri: resource,
-            section: 'basilisk'
-        }).then((config) => {
-            const filePath = vscode_uri_1.URI.parse(resource).fsPath;
-            const base = applyProjectConfig(diagnostics_1.defaultSettings,
-                toolPolicy.allowsDocument(resource, nativeRoots()) ? path.dirname(filePath) : null);
-            const merged = mergeSettings(base, config);
-            const rootPath = getWorkspaceRootPath() || path.dirname(filePath);
-            return resolveQccIncludePaths(merged, rootPath);
-        });
-        documentSettings.set(resource, result);
-    }
+    // An editor can open a file before it exists. Re-read project settings
+    // when the first save makes the path eligible for native tools.
+    const root = toolPolicy.rootForDocument(resource, nativeRoots());
+    const cached = documentSettings.get(resource);
+    if (cached && cached.root === root) return cached.result;
+    const result = connection.workspace.getConfiguration({
+        scopeUri: resource,
+        section: 'basilisk'
+    }).then((config) => {
+        const filePath = vscode_uri_1.URI.parse(resource).fsPath;
+        const base = applyProjectConfig(diagnostics_1.defaultSettings,
+            root && toolPolicy.allowsDocument(resource, nativeRoots()) ? path.dirname(filePath) : null);
+        const merged = mergeSettings(base, config);
+        return resolveQccIncludePaths(merged, getWorkspaceRootPath() || path.dirname(filePath));
+    });
+    documentSettings.set(resource, { root, result });
     return result;
 }
 /**
@@ -283,7 +278,7 @@ function getDocumentSettings(resource) {
  */
 documents.onDidOpen(event => {
     symbolIndex.indexDocument(event.document);
-    forwardDidOpen(event.document);
+    forwardDocument(event.document, 'open');
     void validateTextDocument(event.document, 'open');
 });
 /**
@@ -291,7 +286,7 @@ documents.onDidOpen(event => {
  */
 documents.onDidChangeContent(change => {
     symbolIndex.indexDocument(change.document);
-    forwardDidChange(change.document);
+    forwardDocument(change.document, 'change');
     void validateTextDocument(change.document, 'change');
 });
 /**
@@ -314,7 +309,7 @@ documents.onDidClose(event => {
  * Document saved - run full diagnostics
  */
 documents.onDidSave(async (event) => {
-    forwardDidSave(event.document);
+    forwardDocument(event.document, 'save');
     void validateTextDocument(event.document, 'save');
 });
 async function refreshWorkspace(generation) {
@@ -549,7 +544,7 @@ async function ensureClangd(settings, qccAvailable) {
     clangdClient = client;
     client.onDiagnostics((reportedUri, diagnostics, version) => {
         const doc = openDocument(documents, reportedUri);
-        if (!doc || client !== clangdClient) return;
+        if (!doc || client !== clangdClient || !clangdDocuments.has(doc.uri)) return;
         const uri = doc.uri;
         const revision = doc.version;
         if (!toolPolicy.allowsDocument(uri, nativeRoots())) return;
@@ -593,7 +588,7 @@ async function ensureClangd(settings, qccAvailable) {
         clangdConfigKey = nextKey;
         for (const doc of documents.all()) {
             diagnosticsFor(doc.uri).refresh(doc.version);
-            forwardDidOpen(doc);
+            forwardDocument(doc, 'open');
         }
     }
     catch (error) {
@@ -605,6 +600,7 @@ async function ensureClangd(settings, qccAvailable) {
 async function stopClangd() {
     const client = clangdClient;
     clangdClient = null;
+    clangdDocuments.clear();
     completionContexts.clear();
     clangdConfigKey = null;
     clangdDiagnostics.clear();
@@ -613,7 +609,7 @@ async function stopClangd() {
 }
 function shouldProxyToClangd(settings, uri = null) {
     const mode = settings.clangd.mode;
-    return (nativeToolsAllowed() && (!uri || toolPolicy.allowsDocument(uri, nativeRoots())) &&
+    return (nativeToolsAllowed() && (!uri || (clangdDocuments.has(uri) && toolPolicy.allowsDocument(uri, nativeRoots()))) &&
         settings.clangd.enabled &&
         (mode === 'proxy' || mode === 'augment') &&
         clangdClient !== null &&
@@ -679,51 +675,37 @@ function dedupeDiagnostics(diagnostics) {
     }
     return result;
 }
-// Initialisation replays the current documents once, when the new client is ready.
-function forwardDidOpen(document) {
-    if (!clangdClient?.isReady() || !toolPolicy.allowsDocument(document.uri, nativeRoots())) {
+// A buffer may become eligible only after a save. The first notification
+// for each URI on this client must contain its current full contents.
+function forwardDocument(document, trigger) {
+    if (!clangdClient?.isReady()) return;
+    const { uri, languageId, version } = document;
+    if (!toolPolicy.allowsDocument(uri, nativeRoots())) {
+        forwardDidClose(document);
         return;
     }
-    clangdClient.notify('textDocument/didOpen', {
-        textDocument: {
-            uri: document.uri,
-            languageId: document.languageId,
-            version: document.version,
-            text: document.getText()
-        }
-    });
-}
-function forwardDidChange(document) {
-    if (!clangdClient?.isReady() || !toolPolicy.allowsDocument(document.uri, nativeRoots())) {
-        return;
+    if (!clangdDocuments.has(uri)) {
+        clangdClient.notify('textDocument/didOpen', {
+            textDocument: { uri, languageId, version, text: document.getText() }
+        });
+    } else if (trigger === 'save') {
+        clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
+    } else if (clangdDocuments.get(uri) !== version) {
+        clangdClient.notify('textDocument/didChange', {
+            textDocument: { uri, version },
+            contentChanges: [{ text: document.getText() }]
+        });
     }
-    clangdClient.notify('textDocument/didChange', {
-        textDocument: {
-            uri: document.uri,
-            version: document.version
-        },
-        contentChanges: [
-            {
-                text: document.getText()
-            }
-        ]
-    });
+    clangdDocuments.set(uri, version);
 }
 function forwardDidClose(document) {
-    if (!clangdClient?.isReady()) {
-        return;
+    const { uri } = document;
+    if (!clangdDocuments.delete(uri)) return;
+    clangdDiagnostics.delete(uri);
+    clangdDiagnosticsGeneration.delete(uri);
+    if (clangdClient?.isReady()) {
+        clangdClient.notify('textDocument/didClose', { textDocument: { uri } });
     }
-    clangdClient.notify('textDocument/didClose', {
-        textDocument: { uri: document.uri }
-    });
-}
-function forwardDidSave(document) {
-    if (!clangdClient?.isReady() || !toolPolicy.allowsDocument(document.uri, nativeRoots())) {
-        return;
-    }
-    clangdClient.notify('textDocument/didSave', {
-        textDocument: { uri: document.uri }
-    });
 }
 function getBasiliskCompletionItems(document, params) {
     if (!completionItems) {
@@ -948,7 +930,7 @@ connection.onDefinition(async (params) => {
     if (shouldProxyToClangd(settings, params.textDocument.uri)) {
         try {
             const result = await clangdClient?.request('textDocument/definition', params);
-            if (result) {
+            if (Array.isArray(result) ? result.length > 0 : result) {
                 return result;
             }
         }
@@ -981,7 +963,7 @@ connection.onReferences(async (params) => {
     if (shouldProxyToClangd(settings, params.textDocument.uri)) {
         try {
             const result = await clangdClient?.request('textDocument/references', params);
-            if (Array.isArray(result)) {
+            if (Array.isArray(result) && result.length > 0) {
                 return result;
             }
         }
@@ -1008,7 +990,7 @@ connection.onDocumentSymbol(async (params) => {
     if (shouldProxyToClangd(settings, params.textDocument.uri)) {
         try {
             const result = await clangdClient?.request('textDocument/documentSymbol', params);
-            if (Array.isArray(result)) {
+            if (Array.isArray(result) && result.length > 0) {
                 return result;
             }
         }
@@ -1026,7 +1008,7 @@ connection.onWorkspaceSymbol(async (params) => {
     if (shouldProxyToClangd(settings)) {
         try {
             const result = await clangdClient?.request('workspace/symbol', params);
-            if (Array.isArray(result)) {
+            if (Array.isArray(result) && result.length > 0) {
                 return result;
             }
         }

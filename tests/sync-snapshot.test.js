@@ -47,11 +47,40 @@ test('the recorded qcc-lsp build syncs inside a Git checkout', t => {
     const out = path.join(upstream, 'server', 'out');
     fs.mkdirSync(out, { recursive: true });
     for (const name of names) fs.copyFileSync(path.join(lsp, name), path.join(out, name));
+    fs.writeFileSync(path.join(out, 'cli.js'), '// standalone CLI\n');
     fs.cpSync(path.join(root, 'scripts'), path.join(dest, 'scripts'), { recursive: true });
-    fs.mkdirSync(path.join(dest, 'lsp'));
-    execFileSync('bash', ['scripts/sync-qcc-lsp-server.sh', upstream], { cwd: dest, env });
-    for (const name of names) {
-        assert.deepEqual(fs.readFileSync(path.join(dest, 'lsp', name)),
-            fs.readFileSync(path.join(root, 'lsp', name)), name);
+    const bundled = path.join(root, 'lsp');
+    const live = path.join(dest, 'lsp');
+    fs.cpSync(bundled, live, { recursive: true });
+    const sync = () => execFileSync('bash', ['scripts/sync-qcc-lsp-server.sh', upstream],
+        { cwd: dest, env, stdio: 'pipe' });
+    const snapshot = () => Object.fromEntries(fs.readdirSync(live).map(name =>
+        [name, fs.readFileSync(path.join(live, name))]
+    ));
+    const before = snapshot();
+    const server = path.join(out, 'server.js');
+    const original = fs.readFileSync(server, 'utf8');
+    fs.mkdirSync(path.join(out, 'nested'));
+    for (const helper of ['helper.js', 'nested/helper.js', 'settings.json', 'binding.node']) {
+        fs.writeFileSync(path.join(out, helper), 'module.exports = {};\n');
+        fs.writeFileSync(server, `require("./${helper}");\n${original}`);
+        assert.throws(sync, { status: 1, message: /Unexpected upstream module/ });
+        assert.deepEqual(snapshot(), before, helper);
+        fs.unlinkSync(path.join(out, helper));
+    }
+    fs.writeFileSync(server, original);
+    const policy = path.join(live, 'local-policy.js');
+    fs.unlinkSync(policy);
+    const missingPolicy = snapshot();
+    assert.throws(sync, { status: 1, message: /local-policy\.js/ });
+    assert.deepEqual(snapshot(), missingPolicy);
+    fs.copyFileSync(path.join(bundled, 'local-policy.js'), policy);
+
+    // Force the sync to replace every upstream module. Only Zed supplies the policy.
+    for (const name of names) fs.writeFileSync(path.join(live, name), '// old snapshot\n');
+    sync();
+    assert.deepEqual(fs.readdirSync(live).sort(), Object.keys(before).sort());
+    for (const name of [...names, 'local-policy.js']) {
+        assert.deepEqual(fs.readFileSync(path.join(live, name)), before[name], name);
     }
 });

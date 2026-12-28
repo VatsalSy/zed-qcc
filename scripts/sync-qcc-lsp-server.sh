@@ -26,12 +26,33 @@ if [[ ! -d "${SOURCE_OUT}" ]]; then
   exit 1
 fi
 
+# Only the standalone CLI can be omitted. A new helper, even in a subdirectory,
+# needs a packaging decision before any part of the snapshot is replaced.
+MODULES=(basiliskDetect.js basiliskDocs.js basiliskLanguage.js clangdClient.js
+  clangdConfig.js diagnostics.js pathUtils.js projectConfig.js server.js symbols.js)
+find "${SOURCE_OUT}" ! -type d -print0 |
+  while IFS= read -r -d '' file; do
+    if [[ ! -L "${file}" && -f "${file}" ]]; then
+      # TypeScript emits declarations, source maps and build metadata too.
+      case "${file}" in
+        *.d.ts|*.d.ts.map|*.js.map|*.tsbuildinfo) continue ;;
+      esac
+      for module in "${MODULES[@]}" cli.js; do
+        if [[ "${file}" == "${SOURCE_OUT}/${module}" ]]; then
+          continue 2
+        fi
+      done
+    fi
+    printf 'Unexpected upstream module: %q\n' "${file}" >&2
+    exit 1
+  done
+
 # Stage a complete candidate first; a failed rebase leaves the live snapshot alone.
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed-qcc.XXXXXXXX")"
 trap 'rm -rf "${STAGING_DIR}"' EXIT
 mkdir "${STAGING_DIR}/lsp"
-for file in basiliskDetect basiliskDocs basiliskLanguage clangdClient clangdConfig diagnostics pathUtils projectConfig server symbols; do
-  cp "${SOURCE_OUT}/${file}.js" "${STAGING_DIR}/lsp/"
+for file in "${MODULES[@]}"; do
+  cp "${SOURCE_OUT}/${file}" "${STAGING_DIR}/lsp/"
 done
 # Ignore inherited Git state and any repository around the staging area.
 # Otherwise git apply can silently skip every path outside the current prefix.
@@ -46,6 +67,13 @@ fi
 for file in "${STAGING_DIR}/lsp/"*.js; do
   node --check "${file}"
 done
+# The patched server also requires Zed's own policy. Check it at publication.
+POLICY="${DEST_DIR}/local-policy.js"
+if [[ -L "${POLICY}" || ! -f "${POLICY}" || ! -s "${POLICY}" ]]; then
+  echo "Missing or invalid local-policy.js in the Zed snapshot." >&2
+  exit 1
+fi
+node --check "${POLICY}"
 cp "${STAGING_DIR}/lsp/"*.js "${DEST_DIR}/"
 
 SOURCE_COMMIT="unknown"
