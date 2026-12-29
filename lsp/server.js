@@ -410,13 +410,42 @@ async function validateTextDocument(document, trigger) {
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
     if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
     const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
+    const pending = pendingDiagnostics.get(uri);
     if (!settings || !stillOpen() || !currentSettings(uri, request) ||
-        (pendingDiagnostics.get(uri) ?? 0) > order) return;
-    const checkedLocation = documentSettings.get(uri).location;
-    if (trigger === 'change' && (!settings.diagnosticsOnType || version !== document.version)) return;
+        (pending?.order ?? 0) > order) return;
+    const scope = documentSettings.get(uri);
+    const checkedLocation = scope.location;
     if (trigger === 'save' && !settings.diagnosticsOnSave) return;
-    // Only eligible checks can supersede a saved result.
-    pendingDiagnostics.set(uri, order);
+    if (scope.failed) {
+        // A failed response cannot choose the edit policy or start a check.
+        // A retry for the same saved input may still have a result in flight.
+        const prior = localDiagnostics.get(uri);
+        if (trigger === 'change') {
+            // Retire a superseded live result without starting any new check.
+            if (prior && !currentDisplay(prior, document)) {
+                localDiagnostics.delete(uri);
+                publishDiagnostics(uri, settings, false);
+            }
+            return;
+        }
+        const matches = check => check?.generation === generation && check.version === version &&
+            (!checkedLocation || sameLocation(check.location, checkedLocation));
+        const fallback = { order, generation, version, location: checkedLocation };
+        if (!matches(pending)) pendingDiagnostics.set(uri, fallback);
+        if (!matches(prior)) {
+            localDiagnostics.set(uri, { ...fallback, settings, fallback: true, checkedSave: version === saved?.version,
+                quick: (0, diagnostics_1.quickValidate)(text), compiler: [] });
+        } else if (trigger === 'save') {
+            // A dirty refresh may already have checked this exact revision.
+            prior.checkedSave = true;
+            if (sameLocation(prior.location, checkedLocation) && sameFile(saved?.location, checkedLocation)) {
+                prior.interrupted = false;
+            }
+        }
+        publishDiagnostics(uri, settings, false);
+        return;
+    }
+    if (trigger === 'change' && (!settings.diagnosticsOnType || version !== document.version)) return;
     // A refresh can revisit a dirty editor buffer. Keep local syntax hints
     // live, but only send saved text to qcc when on-type checks are off.
     const live = settings.diagnosticsOnType && trigger !== 'save';
@@ -425,12 +454,21 @@ async function validateTextDocument(document, trigger) {
     // Record the input of this check. A later save, or loss of the path,
     // must not hide the completed result while its replacement is pending.
     const checkedSave = savedText !== null && (!live || version === saved.version);
+    const check = { order, generation, location: checkedLocation, checkedSave, version: checkedSave ? saved.version : version };
+    pendingDiagnostics.set(uri, check);
     const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings, trigger);
     // The compiler read the captured buffer, even if its file has since
     // vanished. Keep that result until a newer eligible check takes over.
-    if (!stillOpen() || pendingDiagnostics.get(uri) !== order) return;
+    // With on-type checks enabled, even a save result can be overtaken
+    // by an edit while the editor is still resolving its new preferences.
+    if (!stillOpen() || pendingDiagnostics.get(uri) !== check ||
+        (settings.diagnosticsOnType && version !== document.version)) return;
     const location = toolPolicy.documentLocation(uri, nativeRoots());
-    const checked = { ...diagnostics, location: checkedLocation, checkedSave, settings, generation };
+    // A save-only refresh can compile an older revision than its quick checks.
+    const checked = {
+        ...check, ...diagnostics, settings,
+        interrupted: !sameLocation(checkedLocation, location)
+    };
     localDiagnostics.set(uri, checked);
     const latest = documentSettings.get(uri);
     if (latest?.settings && currentSettings(uri, latest.result)) {
@@ -440,9 +478,6 @@ async function validateTextDocument(document, trigger) {
         // pending. Keep the checked view only in its original project.
         publishDiagnostics(uri, settings, sameLocation(checkedLocation, location));
     }
-    // A completed check can still describe the editor while the file is
-    // missing. Do not publish that compiler result again after replacement.
-    if (!sameLocation(checkedLocation, location)) checked.compiler = [];
 }
 function mergeStringArrays(primary, secondary) {
     if (!secondary || secondary.length === 0) {
@@ -887,18 +922,57 @@ function nativeReport(uri, settings) {
     return settings.diagnosticsOnSave ? view.savedView : null;
 }
 
+function currentBuffer(checked, document) {
+    return checked?.generation === workspaceGeneration && checked.version === document?.version;
+}
+
+function currentDisplay(checked, document) {
+    if (!checked || checked.generation !== workspaceGeneration) return false;
+    if (!checked.checkedSave || checked.settings.diagnosticsOnType) return currentBuffer(checked, document);
+    // An edit can overtake a save-only result. Only another save replaces
+    // that revision, even if the saved input is no longer safe to replay.
+    const savedVersion = savedDocuments.get(document)?.version;
+    if (savedVersion === undefined || checked.version === savedVersion) return true;
+    // A failed hover can retire clangd before the new saved qcc check
+    // completes. Keep the last result until that actual replacement arrives.
+    const pending = pendingDiagnostics.get(document.uri);
+    return pending?.checkedSave && pending.order > checked.order && pending.version === savedVersion &&
+        sameLocation(pending.location, checked.location);
+}
+
 function publishDiagnostics(uri, settings, includeClangd = true) {
+    const document = documents.get(uri);
+    const scope = documentSettings.get(uri);
+    let checked = localDiagnostics.get(uri);
+    // A failed preference request cannot grant access. Keep only results
+    // authorised for the relevant saved or live revision.
+    if (scope?.failed && settings === scope.settings) {
+        includeClangd = false;
+        if (currentDisplay(checked, document)) settings = checked.settings;
+        else checked = null;
+    } else if (checked?.fallback && !currentDisplay(checked, document)) {
+        checked = null;
+    } else if (checked?.settings.diagnosticsOnType && checked.version !== document?.version) {
+        // Turning off clangd does not change the document. A real edit does.
+        checked = null;
+    }
     const mode = settings.clangd.diagnosticsMode;
     const report = includeClangd && mode !== 'none' ? nativeReport(uri, settings) : null;
     const clangd = report ? (mode === 'filtered' ? report.filtered : report.all) : [];
     // Quick checks depend only on the captured text. A compiler result
     // belongs to the project that supplied its headers.
-    const checked = localDiagnostics.get(uri);
     const local = checked?.quick.slice() ?? [];
     if (checked?.compiler.length && settings.enableDiagnostics) {
         const location = toolPolicy.documentLocation(uri, nativeRoots());
-        if ((settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave)) &&
-            (!location || sameLocation(checked.location, location))) local.push(...checked.compiler);
+        // During a gap, re-publishing the same warning must not depend on
+        // whether the compiler or the failing preference request ended first.
+        const sameBuffer = currentBuffer(checked, documents.get(uri));
+        const eligible = location
+            ? sameLocation(checked.location, location) && (!checked.interrupted || sameBuffer)
+            : checked.generation === workspaceGeneration;
+        if (eligible && (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave))) {
+            local.push(...checked.compiler);
+        }
     }
     const merged = dedupeDiagnostics([...clangd, ...local]);
     const limited = merged.slice(0, settings.maxNumberOfProblems);
@@ -1041,16 +1115,11 @@ function forwardDidClose(document, fileChanged = false) {
     const checked = localDiagnostics.get(uri);
     const retire = fileChanged && checked?.compiler.length;
     const moved = retire && !sameLocation(checked.location, toolPolicy.documentLocation(uri, nativeRoots()));
-    // Never reuse a retired input. Returning to the same path on hover
-    // does not itself replace the last saved result in the editor.
-    if (retire) checked.compiler = [];
+    // A hover returning to the same location can still display the
+    // unchanged buffer's last result. Its saved text is never replayed.
+    if (retire && (moved || !currentBuffer(checked, document))) checked.compiler = [];
     if (documents.get(uri) === document && (view?.visible || view?.savedView || moved)) {
-        const scope = documentSettings.get(uri);
-        // A failed lookup disables new checks. It is not a user preference
-        // to hide a completed saved check from the current workspace.
-        const display = scope?.failed && checked?.checkedSave && checked.generation === workspaceGeneration
-            ? checked.settings : scope?.settings || globalSettings;
-        publishDiagnostics(uri, display, false);
+        publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
     }
     if (!clangdDocuments.delete(uri)) return;
     if (clangdClient?.isReady()) {
