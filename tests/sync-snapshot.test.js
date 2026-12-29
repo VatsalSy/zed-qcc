@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-test('the recorded qcc-lsp build syncs inside a Git checkout', t => {
+test('the recorded qcc-lsp build syncs inside a Git checkout', async t => {
     const root = path.join(__dirname, '..');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zed-snapshot-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -83,4 +83,25 @@ test('the recorded qcc-lsp build syncs inside a Git checkout', t => {
     for (const name of [...names, 'local-policy.js']) {
         assert.deepEqual(fs.readFileSync(path.join(live, name)), before[name], name);
     }
+
+    const rejectWithoutChanges = () => {
+        fs.writeFileSync(path.join(live, 'basiliskDetect.js'), '// old snapshot\n');
+        const previous = snapshot();
+        assert.throws(sync, { status: 1, message: /Unexpected destination module/ });
+        assert.deepEqual(snapshot(), previous);
+    };
+    const obsolete = path.join(live, 'obsolete.js');
+    fs.writeFileSync(obsolete, '// obsolete module\n');
+    await t.test('rejects an obsolete destination module', rejectWithoutChanges);
+    fs.unlinkSync(obsolete);
+
+    await t.test('rejects a symlinked destination module', () => {
+        const target = path.join(tmp, 'private.js');
+        const link = path.join(live, 'server.js');
+        fs.writeFileSync(target, '// private target\n');
+        fs.unlinkSync(link);
+        fs.symlinkSync(target, link);
+        rejectWithoutChanges();
+        assert.equal(fs.readlinkSync(link), target);
+    });
 });

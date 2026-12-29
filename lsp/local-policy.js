@@ -66,10 +66,9 @@ function createPolicy(env) {
             return null;
         }
     }
-    function inspectLocation(uri, uris) {
+    function inspectLocation(uri, roots) {
         const file = filePath(uri);
-        const roots = approvedRoots(uris);
-        if (!file || !roots) return null;
+        if (!file || !roots?.length) return null;
         try {
             // Resolve the parent separately: qcc includes this directory
             // even when the final component is a link to another project.
@@ -83,14 +82,22 @@ function createPolicy(env) {
             return null;
         }
     }
-    function documentLocation(uri, roots) {
-        const entry = inspectLocation(uri, roots);
+    function documentLocation(uri, uris) {
+        const entry = inspectLocation(uri, approvedRoots(uris));
         return entry?.root && entry.targetRoot ? entry : null;
+    }
+    // Identity for the local saved-text cache only. Folder membership and
+    // clangd permissions are checked separately at the point of use.
+    const configured = Array.from(allowed);
+    function savedLocation(uri) {
+        const entry = inspectLocation(uri, configured);
+        if (!entry?.root || !entry.targetRoot) return null;
+        return { directory: entry.directory, target: entry.target };
     }
     // Only a known, wholly external file is outside the workspace search
     // obligation. Missing files and links crossing the boundary stay local.
-    function externalLocation(uri, roots) {
-        const entry = inspectLocation(uri, roots);
+    function externalLocation(uri, uris) {
+        const entry = inspectLocation(uri, approvedRoots(uris));
         return entry && !entry.root && !entry.targetRoot ? entry : null;
     }
     function rootForDocument(uri, roots) {
@@ -101,6 +108,7 @@ function createPolicy(env) {
         allowsDocument: (uri, roots) => rootForDocument(uri, roots) !== null,
         approvedRoots,
         documentLocation,
+        savedLocation,
         externalLocation,
         rootForPath,
         rootForDocument,
@@ -110,33 +118,42 @@ function createPolicy(env) {
     };
 }
 
-// Keep the last displayed result while clangd rebuilds. It can combine a
-// save and a later edit into one response for the newer document version.
+// A saved report and a newer edit can arrive in either order. Keep both
+// until the editor selects a diagnostic view or saves another revision.
 class DiagnosticCache {
     visible = null;
+    reportedText = null;
     latest = null;
+    saved = null;
     requested = null;
-    waiting = false;
 
     refresh(version) {
+        if (this.requested === version) return;
         this.requested = version;
-        this.waiting = this.latest?.version !== version;
-        this.visible = this.latest;
+        this.saved = this.latest?.version === version ? this.latest : null;
     }
 
-    record(version, all, filtered, versioned = true) {
-        this.latest = { version, all, filtered, versioned };
-        return this.latest;
+    restore(previous) {
+        this.visible = previous.visible;
+        if (previous.saved?.version === this.requested) this.saved = previous.saved;
     }
 
-    show(report, settings) {
-        if (report !== this.latest) return false;
-        if (!settings.diagnosticsOnType &&
-            !(settings.diagnosticsOnSave && (this.waiting || this.requested === report.version))) return false;
-        // An unversioned empty notification can belong to the previous tab.
-        if (report.versioned || report.all.length) this.waiting = false;
-        this.visible = report;
-        return true;
+    record(version, all, filtered, currentVersion) {
+        const report = { version, all, filtered };
+        if (version === currentVersion) this.latest = report;
+        if (version === this.requested) this.saved = report;
+        return report;
+    }
+
+    match(settings, version) {
+        if (settings.diagnosticsOnType) return this.latest?.version === version ? this.latest : null;
+        return settings.diagnosticsOnSave ? this.saved : null;
+    }
+
+    display(settings, version) {
+        if (!settings.diagnosticsOnType && !settings.diagnosticsOnSave) return null;
+        this.visible = this.match(settings, version) || this.visible;
+        return this.visible;
     }
 }
 

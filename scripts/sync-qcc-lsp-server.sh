@@ -30,22 +30,33 @@ fi
 # needs a packaging decision before any part of the snapshot is replaced.
 MODULES=(basiliskDetect.js basiliskDocs.js basiliskLanguage.js clangdClient.js
   clangdConfig.js diagnostics.js pathUtils.js projectConfig.js server.js symbols.js)
-find "${SOURCE_OUT}" ! -type d -print0 |
-  while IFS= read -r -d '' file; do
-    if [[ ! -L "${file}" && -f "${file}" ]]; then
-      # TypeScript emits declarations, source maps and build metadata too.
-      case "${file}" in
-        *.d.ts|*.d.ts.map|*.js.map|*.tsbuildinfo) continue ;;
-      esac
-      for module in "${MODULES[@]}" cli.js; do
-        if [[ "${file}" == "${SOURCE_OUT}/${module}" ]]; then
-          continue 2
-        fi
-      done
-    fi
-    printf 'Unexpected upstream module: %q\n' "${file}" >&2
-    exit 1
-  done
+check_modules() {
+  local root="$1" kind="$2" file module
+  shift 2
+  if [[ -L "$root" || ! -d "$root" ]]; then
+    printf 'Expected a regular %s directory: %q\n' "$kind" "$root" >&2
+    return 1
+  fi
+  find "$root" ! -type d -print0 |
+    while IFS= read -r -d '' file; do
+      if [[ ! -L "$file" && -f "$file" ]]; then
+        # Only the upstream compiler output includes build metadata.
+        case "$kind:$file" in
+          upstream:*.d.ts|upstream:*.d.ts.map|upstream:*.js.map|upstream:*.tsbuildinfo) continue ;;
+        esac
+        for module in "$@"; do
+          if [[ "$file" == "$root/$module" ]]; then
+            continue 2
+          fi
+        done
+      fi
+      printf 'Unexpected %s module: %q\n' "$kind" "$file" >&2
+      exit 1
+    done
+}
+check_modules "$SOURCE_OUT" upstream "${MODULES[@]}" cli.js
+# Reject obsolete files and links instead of overwriting or deleting them.
+check_modules "$DEST_DIR" destination "${MODULES[@]}" local-policy.js UPSTREAM.txt
 
 # Stage a complete candidate first; a failed rebase leaves the live snapshot alone.
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed-qcc.XXXXXXXX")"
