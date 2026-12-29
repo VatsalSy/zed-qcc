@@ -668,11 +668,8 @@ async function ensureClangd(settings, qccAvailable) {
         const saved = Number.isInteger(version) && revision === snapshot?.version &&
             sameFile(snapshot.location, sent.location) &&
             (revision === sent.version || revision === sent.saved?.version);
+        if (!current && !saved) return;
         const cache = diagnosticsFor(doc);
-        if (!current && !saved) {
-            cache.reportedText = null;
-            return;
-        }
         const normalized = diagnostics.map((diagnostic) => ({
             ...diagnostic,
             source: diagnostic.source || 'clangd'
@@ -680,7 +677,6 @@ async function ensureClangd(settings, qccAvailable) {
         // Cache both views against this revision before configuration can
         // change. clangd may never send another report for an unchanged file.
         const text = current ? doc.getText() : snapshot.text;
-        cache.reportedText = text;
         const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, text);
         const report = cache.record(revision, normalized, filtered, doc.version);
         const generation = workspaceGeneration;
@@ -899,17 +895,14 @@ function forwardDocument(document, trigger) {
     } else if (trigger === 'save' || (prior.pendingSave && saved)) {
         const check = saved || { version, text: document.getText() };
         const sent = clangdDocuments.get(uri);
-        // After a quick undo, clangd can skip an identical draft even
-        // with wantDiagnostics. Rebuild only for repeated or unknown text.
+        // clangd can skip identical text after an undo even if the earlier
+        // report is still in flight. An actual save retries a missing result.
         const cache = diagnosticsFor(document);
-        const request = { wantDiagnostics: true };
-        if (cache.reportedText === null || cache.reportedText === check.text) request.forceRebuild = true;
+        const request = { wantDiagnostics: true, forceRebuild: true };
         if (sent.version !== check.version) {
             update(check.version, check.text, request);
-        } else if (sent.saved?.version !== check.version &&
-            cache.latest?.version !== check.version && cache.saved?.version !== check.version) {
-            // clangd can coalesce the save with a later edit. Request the
-            // existing revision without changing the buffer or its version.
+        } else if (cache.latest?.version !== check.version && cache.saved?.version !== check.version) {
+            // Request the current revision without resending the edit.
             clangdClient.notify('textDocument/didChange', {
                 textDocument: { uri, version: check.version }, contentChanges: [], ...request
             });

@@ -568,8 +568,9 @@ test('first save opens a new file in clangd and loads local includes', { timeout
     const change = (version, text) => client.send({ method: 'textDocument/didChange', params: {
         textDocument: { uri, version }, contentChanges: [{ text }]
     } });
+    const afterSave = client.received.length;
     change(2, 'int next;\n');
-    await reported('didChange');
+    await client.receive((m, i) => i >= afterSave && m.params?.message === 'fixture didChange');
     fs.unlinkSync(file);
     change(3, 'int no_longer_allowed;\n');
     await reported('didClose');
@@ -594,11 +595,15 @@ test('first save opens a new file in clangd and loads local includes', { timeout
     const entries = events();
     assert.equal(new Set(entries.map(e => e.pid)).size, 1);
     assert.deepEqual(entries.map(e => e.name), [
-        'didOpen', 'definition', 'didSave', 'didChange', 'didClose', 'didOpen', 'definition', 'definition'
+        'didOpen', 'definition', 'didChange', 'didSave', 'didChange', 'didClose', 'didOpen', 'definition', 'definition'
     ]);
     assert.deepEqual(entries[0].params.textDocument, textDocument);
-    assert.deepEqual(entries[3].params.contentChanges, [{ text: 'int next;\n' }]);
-    assert.deepEqual(entries[5].params.textDocument, {
+    // This fixture never returns diagnostics. Saving again requests the missing report.
+    assert.deepEqual(entries[2].params, {
+        textDocument: { uri, version: 1 }, contentChanges: [], wantDiagnostics: true, forceRebuild: true
+    });
+    assert.deepEqual(entries[4].params.contentChanges, [{ text: 'int next;\n' }]);
+    assert.deepEqual(entries[6].params.textDocument, {
         ...textDocument, version: 3, text: 'int no_longer_allowed;\n'
     });
 });
@@ -1767,6 +1772,41 @@ test('clangd receives only links admitted by both file and directory checks', { 
     assert.deepEqual(opened, allowed.map(file => 'native open ' + f.uri(file)));
 });
 
+test('a clangd report received while the file is missing forces one rebuild on save', { timeout: 10000 }, async t => {
+    if (process.platform === 'win32') return t.skip('POSIX fixture');
+    const { f, client, open, edits } = await navigationClient(t, {
+        gatedReports: [['absent v2', 2], ['restored v2', 2]]
+    });
+    const textDocument = open('int before;\n');
+    const contains = message => m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri &&
+        m.params.diagnostics.some(d => d.source === 'clangd' && d.message === message);
+    await client.receive(contains('ordinary warning'));
+    const text = 'int after;\n';
+    const revision = { ...textDocument, version: 2 };
+    const change = { method: 'textDocument/didChange', params: { textDocument: revision, contentChanges: [{ text }] } };
+    const save = { method: 'textDocument/didSave', params: { textDocument } };
+    const saveAndDrain = async () => {
+        const start = client.received.length;
+        client.send(save);
+        await client.receive((m, i) => i >= start && m.params?.message === 'released on save');
+    };
+    client.send(change);
+    await client.receive(m => m.params?.message === 'navigation edit');
+    fs.unlinkSync(f.document);
+    fs.writeFileSync(path.join(f.tmp, 'release-absent v2'), '');
+    // The marker follows the discarded report on the same native stream.
+    await client.receive(m => m.params?.message === 'absent v2 sent');
+    fs.writeFileSync(f.document, text);
+    await saveAndDrain();
+    fs.writeFileSync(path.join(f.tmp, 'release-restored v2'), '');
+    await client.receive(contains('restored v2'));
+    await saveAndDrain();
+    assert.equal(client.received.some(contains('absent v2')), false);
+    assert.deepEqual(edits(), [change, { method: 'textDocument/didChange', params: {
+        textDocument: revision, contentChanges: [], wantDiagnostics: true, forceRebuild: true
+    } }, save, save]);
+});
+
 test('a hover cannot cache client defaults for a file that vanished before settings arrived', { timeout: 10000 }, async t => {
     if (process.platform === 'win32') return t.skip('POSIX fixture');
     const { f, client, open } = await navigationClient(t, {
@@ -2188,7 +2228,7 @@ for (const [deferred, editAgain] of [[true, false], [true, true], [false, true]]
         // Request only the saved revision, even when a newer edit immediately follows.
         const request = { method: saved.method, params: {
             textDocument: saved.params.textDocument,
-            contentChanges: deferred ? saved.params.contentChanges : [], wantDiagnostics: true
+            contentChanges: deferred ? saved.params.contentChanges : [], wantDiagnostics: true, forceRebuild: true
         } };
         const expected = deferred ? [request, save] : [saved, request, save];
         if (editAgain) expected.push(change(3));
@@ -2875,27 +2915,41 @@ test('a saved clangd report survives a refresh that holds back the next edit', {
     assert.deepEqual(reports.at(-1), ['saved v2']);
 });
 
-test('saving after undo requests a fresh result for identical text', { timeout: 10000 }, async t => {
-    if (process.platform === 'win32') return t.skip('POSIX fixture');
-    const { f, client, open, edits } = await navigationClient(t, { gatedReports: [['clean v2', 2]] });
-    const textDocument = open('int before;\n');
-    await client.receive(m => m.params?.message === 'native diagnostics sent');
-    const change = (version, text) => client.send({ method: 'textDocument/didChange', params: {
-        textDocument: { ...textDocument, version }, contentChanges: [{ text }]
-    } });
-    const fixed = 'int after;\n';
-    change(2, fixed);
-    await client.receive(m => m.params?.message === 'navigation edit');
-    fs.writeFileSync(path.join(f.tmp, 'release-clean v2'), '');
-    await client.receive(m => m.params?.message === 'clean v2 sent');
-    change(3, fixed + ' ');
-    change(4, fixed);
-    fs.writeFileSync(f.document, fixed);
-    client.send({ method: 'textDocument/didSave', params: { textDocument } });
-    await client.receive(m => m.params?.message === 'released on save');
-    assert.deepEqual(edits().filter(e => e.params.forceRebuild), [{
-        method: 'textDocument/didChange', params: {
+for (const delayed of [false, true]) {
+    const timing = delayed ? 'after' : 'before';
+    test(`saving after undo retries a missing result when v2 arrives ${timing} saving v4`, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const { f, client, open, edits } = await navigationClient(t, { gatedReports: [['clean v2', 2]] });
+        const textDocument = open('int before;\n');
+        await client.receive(m => m.params?.message === 'native diagnostics sent');
+        const release = async () => {
+            fs.writeFileSync(path.join(f.tmp, 'release-clean v2'), '');
+            await client.receive(m => m.params?.message === 'clean v2 sent');
+        };
+        const change = (version, text) => ({ method: 'textDocument/didChange', params: {
+            textDocument: { ...textDocument, version }, contentChanges: [{ text }]
+        } });
+        const fixed = 'int after;\n';
+        const typing = [change(2, fixed), change(3, fixed + ' '), change(4, fixed)];
+        client.send(typing[0]);
+        await client.receive(m => m.params?.message === 'navigation edit');
+        if (!delayed) await release();
+        client.send(typing[1]);
+        client.send(typing[2]);
+        await client.receive(m => m.params?.message === 'navigation edit' && edits().length >= 3);
+        assert.deepEqual(edits(), typing);
+        fs.writeFileSync(f.document, fixed);
+        const save = { method: 'textDocument/didSave', params: { textDocument } };
+        const request = { method: 'textDocument/didChange', params: {
             textDocument: { ...textDocument, version: 4 }, contentChanges: [], wantDiagnostics: true, forceRebuild: true
+        } };
+        // The stub never reports v4. Wait for each actual save before continuing.
+        for (let i = 0; i < 2; i++) {
+            const offset = client.received.length;
+            client.send(save);
+            await client.receive((m, n) => n >= offset && m.params?.message === 'released on save');
+            if (delayed && i === 0) await release();
         }
-    }]);
-});
+        assert.deepEqual(edits(), [...typing, request, save, request, save]);
+    });
+}

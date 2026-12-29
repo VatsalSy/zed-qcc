@@ -122,7 +122,6 @@ function createPolicy(env) {
 // until the editor selects a diagnostic view or saves another revision.
 class DiagnosticCache {
     visible = null;
-    reportedText = null;
     latest = null;
     saved = null;
     requested = null;

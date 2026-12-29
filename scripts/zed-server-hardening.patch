@@ -646,7 +646,7 @@ index 8d9b380..e22b416 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..81a78d0 100644
+index 86541d9..cd026b1 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -1294,12 +1294,12 @@ index 86541d9..81a78d0 100644
 +
 +function sameFile(left, right) {
 +    return left && right && left.target === right.target && left.directory === right.directory;
-+}
+ }
+-function buildClangdConfigKey(settings, args, compileCommandsDir) {
 +
 +function sameLocation(left, right) {
 +    return sameFile(left, right) && left.root === right.root && left.targetRoot === right.targetRoot;
- }
--function buildClangdConfigKey(settings, args, compileCommandsDir) {
++}
 +
 +// Directory links follow the physical project. For a file link, both
 +// physical projects must be selected and each directory must allow forwarding.
@@ -1367,7 +1367,7 @@ index 86541d9..81a78d0 100644
      if (compileCommandsDir) {
          args.push(`--compile-commands-dir=${compileCommandsDir}`);
      }
-@@ -509,109 +634,189 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -509,109 +634,185 @@ async function ensureClangd(settings, qccAvailable) {
              ...settings.clangd,
              fallbackFlags
          }
@@ -1412,11 +1412,8 @@ index 86541d9..81a78d0 100644
 +        const saved = Number.isInteger(version) && revision === snapshot?.version &&
 +            sameFile(snapshot.location, sent.location) &&
 +            (revision === sent.version || revision === sent.saved?.version);
++        if (!current && !saved) return;
 +        const cache = diagnosticsFor(doc);
-+        if (!current && !saved) {
-+            cache.reportedText = null;
-+            return;
-+        }
          const normalized = diagnostics.map((diagnostic) => ({
              ...diagnostic,
              source: diagnostic.source || 'clangd'
@@ -1449,7 +1446,6 @@ index 86541d9..81a78d0 100644
 +        // Cache both views against this revision before configuration can
 +        // change. clangd may never send another report for an unchanged file.
 +        const text = current ? doc.getText() : snapshot.text;
-+        cache.reportedText = text;
 +        const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, text);
 +        const report = cache.record(revision, normalized, filtered, doc.version);
 +        const generation = workspaceGeneration;
@@ -1618,7 +1614,7 @@ index 86541d9..81a78d0 100644
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
      connection.sendDiagnostics({ uri, diagnostics: limited });
-@@ -637,50 +842,93 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +838,90 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1687,17 +1683,14 @@ index 86541d9..81a78d0 100644
 +    } else if (trigger === 'save' || (prior.pendingSave && saved)) {
 +        const check = saved || { version, text: document.getText() };
 +        const sent = clangdDocuments.get(uri);
-+        // After a quick undo, clangd can skip an identical draft even
-+        // with wantDiagnostics. Rebuild only for repeated or unknown text.
++        // clangd can skip identical text after an undo even if the earlier
++        // report is still in flight. An actual save retries a missing result.
 +        const cache = diagnosticsFor(document);
-+        const request = { wantDiagnostics: true };
-+        if (cache.reportedText === null || cache.reportedText === check.text) request.forceRebuild = true;
++        const request = { wantDiagnostics: true, forceRebuild: true };
 +        if (sent.version !== check.version) {
 +            update(check.version, check.text, request);
-+        } else if (sent.saved?.version !== check.version &&
-+            cache.latest?.version !== check.version && cache.saved?.version !== check.version) {
-+            // clangd can coalesce the save with a later edit. Request the
-+            // existing revision without changing the buffer or its version.
++        } else if (cache.latest?.version !== check.version && cache.saved?.version !== check.version) {
++            // Request the current revision without resending the edit.
 +            clangdClient.notify('textDocument/didChange', {
 +                textDocument: { uri, version: check.version }, contentChanges: [], ...request
 +            });
@@ -1749,7 +1742,7 @@ index 86541d9..81a78d0 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +962,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +955,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -1795,7 +1788,7 @@ index 86541d9..81a78d0 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +986,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +979,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -1804,7 +1797,7 @@ index 86541d9..81a78d0 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +1073,71 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1066,71 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -1892,7 +1885,7 @@ index 86541d9..81a78d0 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1162,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1155,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -1924,7 +1917,7 @@ index 86541d9..81a78d0 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1184,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1177,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -1955,7 +1948,7 @@ index 86541d9..81a78d0 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1207,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1200,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -1987,7 +1980,7 @@ index 86541d9..81a78d0 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1225,38 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1218,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -2053,7 +2046,7 @@ index 86541d9..81a78d0 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1323,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1316,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');
