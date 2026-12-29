@@ -229,6 +229,11 @@ async function refreshTools(generation, reloadDocs, revalidate = true) {
     if (generation !== workspaceGeneration) return;
     const qccAvailable = await checkQccAndLog(globalSettings);
     if (generation !== workspaceGeneration) return;
+    // The prior generation's checks were cancelled. Start their replacements
+    // even if a new clangd never answers its initialise request.
+    if (revalidate) {
+        for (const document of documents.all()) void validateTextDocument(document, 'open');
+    }
     try {
         await ensureClangd(globalSettings, qccAvailable);
     }
@@ -239,8 +244,6 @@ async function refreshTools(generation, reloadDocs, revalidate = true) {
             void connection.window.showErrorMessage(message);
         }
     }
-    if (!revalidate || generation !== workspaceGeneration) return;
-    for (const document of documents.all()) void validateTextDocument(document, 'open');
 }
 /**
  * Get document settings
@@ -333,22 +336,14 @@ async function diagnosticSettings(uri, relevant, onSave = false) {
     return { request, settings };
 }
 
-/**
- * Document opened
- */
-documents.onDidOpen(event => {
-    rememberSaved(event.document);
-    symbolIndex.indexDocument(event.document);
-    forwardDocument(event.document, 'open');
-    void validateTextDocument(event.document, 'open');
-});
-/**
- * Document content changed
- */
-documents.onDidChangeContent(change => {
-    symbolIndex.indexDocument(change.document);
-    forwardDocument(change.document, 'change');
-    void validateTextDocument(change.document, 'change');
+// TextDocuments emits a content event on open too. Capture the initial saved
+// version first, then send and validate each revision only once.
+documents.onDidOpen(({ document }) => rememberSaved(document));
+documents.onDidChangeContent(({ document }) => {
+    const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
+    symbolIndex.indexDocument(document);
+    forwardDocument(document, trigger);
+    void validateTextDocument(document, trigger);
 });
 /**
  * Document closed
@@ -449,14 +444,21 @@ async function validateTextDocument(document, trigger) {
     // A refresh can revisit a dirty editor buffer. Keep local syntax hints
     // live, but only send saved text to qcc when on-type checks are off.
     const live = settings.diagnosticsOnType && trigger !== 'save';
+    // An open or edit can already have checked this revision while the
+    // refresh was probing qcc. A new settings generation clears this map.
+    if (trigger === 'open' && live && pending?.live && pending.version === version &&
+        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
     const savedText = sameFile(saved?.location, checkedLocation) ? saved.text : null;
     const compilerText = live ? text : savedText;
     // Record the input of this check. A later save, or loss of the path,
     // must not hide the completed result while its replacement is pending.
     const checkedSave = savedText !== null && (!live || version === saved.version);
-    const check = { order, generation, location: checkedLocation, checkedSave, version: checkedSave ? saved.version : version };
+    const check = {
+        order, generation, location: checkedLocation, settings, live, checkedSave,
+        version: checkedSave ? saved.version : version
+    };
     pendingDiagnostics.set(uri, check);
-    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings, trigger);
+    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings);
     // The compiler read the captured buffer, even if its file has since
     // vanished. Keep that result until a newer eligible check takes over.
     // With on-type checks enabled, even a save result can be overtaken
@@ -466,7 +468,7 @@ async function validateTextDocument(document, trigger) {
     const location = toolPolicy.documentLocation(uri, nativeRoots());
     // A save-only refresh can compile an older revision than its quick checks.
     const checked = {
-        ...check, ...diagnostics, settings,
+        ...check, ...diagnostics,
         interrupted: !sameLocation(checkedLocation, location)
     };
     localDiagnostics.set(uri, checked);
@@ -504,8 +506,21 @@ function nativeRoots() {
 function nativeToolsAllowed() {
     return toolPolicy.allowsWorkspace(nativeRoots());
 }
+// Only fixed messages enter this set. Never echo client values or project paths.
+const policyNotices = new Set();
+function explainOnce(message) {
+    if (policyNotices.has(message)) return;
+    policyNotices.add(message);
+    connection.console.info(message);
+}
 function mergeSettings(base, partial = {}) {
     partial = partial || {};
+    if (partial.qccPath !== undefined || partial.basiliskPath !== undefined ||
+        ['path', 'args', 'compileCommandsDir', 'fallbackFlags'].some(key => partial.clangd?.[key] !== undefined)) {
+        explainOnce('The server ignores client launch settings (qccPath, basiliskPath, clangd.path, clangd.args, ' +
+            'clangd.compileCommandsDir and clangd.fallbackFlags). Use BASILISK_QCC_PATH, BASILISK_CLANGD_PATH ' +
+            'and BASILISK in the editor environment for trusted paths.');
+    }
     const flags = partial.qcc?.includePaths;
     const includePaths = Array.isArray(flags) ? flags.filter(x => typeof x === 'string') : [];
     return {
@@ -599,7 +614,19 @@ async function refreshBasiliskDocumentation() {
     }
 }
 async function checkQccAndLog(settings) {
-    if (!nativeToolsAllowed() || !toolPolicy.qccPath) return false;
+    if (!nativeToolsAllowed()) {
+        let reason = 'A workspace folder is unapproved or unavailable.';
+        if (!process.env.BASILISK_QCC_TRUSTED_ROOTS) reason = 'No trusted roots configured.';
+        else if (!toolPolicy.hasTrustedRoots) reason = 'No configured trusted root resolves to a directory.';
+        else if (!workspaceFolders.length) reason = 'No workspace folder is open.';
+        explainOnce(reason + ' Using local features only. BASILISK_QCC_TRUSTED_ROOTS must list every trusted workspace folder by absolute path.');
+        return false;
+    }
+    if (!toolPolicy.clangdPath) explainOnce('clangd is disabled. BASILISK_CLANGD_PATH must be an absolute path.');
+    if (!toolPolicy.qccPath) {
+        explainOnce('Compiler checks are disabled. BASILISK_QCC_PATH must be an absolute path.');
+        return false;
+    }
     settings = mergeSettings(settings);
     const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
     const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
@@ -668,15 +695,6 @@ function syncedWithClangd(doc) {
     return sent && sent.version === doc.version && sameLocation(sent.location, clangdLocation(doc.uri));
 }
 
-function buildClangdConfigKey(settings, args, compileCommandsDir, roots) {
-    return JSON.stringify({
-        roots: Array.from(roots),
-        path: settings.clangd.path,
-        args,
-        compileCommandsDir,
-        fallbackFlags: settings.clangd.fallbackFlags
-    });
-}
 async function ensureClangd(settings, qccAvailable) {
     const request = ++clangdRequest;
     const generation = workspaceGeneration;
@@ -704,21 +722,10 @@ async function ensureClangd(settings, qccAvailable) {
     }
     const [rootUri, rootPath] = roots.entries().next().value;
     const basiliskRoot = (0, clangdConfig_1.resolveBasiliskRoot)(settings, rootPath);
-    const compileCommandsDir = (0, clangdConfig_1.resolvePathSetting)(clangdSettings.compileCommandsDir, rootPath) ||
-        (basiliskRoot ? basiliskRoot : '');
     const args = ['--enable-config=false'];
-    if (compileCommandsDir) {
-        args.push(`--compile-commands-dir=${compileCommandsDir}`);
-    }
-    const derivedFallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
-    const fallbackFlags = (0, clangdConfig_1.mergeFlags)(clangdSettings.fallbackFlags, derivedFallbackFlags);
-    const nextKey = buildClangdConfigKey({
-        ...settings,
-        clangd: {
-            ...settings.clangd,
-            fallbackFlags
-        }
-    }, args, compileCommandsDir, roots);
+    if (basiliskRoot) args.push(`--compile-commands-dir=${basiliskRoot}`);
+    const fallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
+    const nextKey = JSON.stringify({ roots: Array.from(roots), clangdPath, args, fallbackFlags });
     if (clangdClient && clangdConfigKey === nextKey && clangdClient.isReady()) {
         clangdGeneration = generation;
         // The file can disappear or return without an editor notification.
@@ -873,19 +880,13 @@ function shouldProxyToClangd(settings, uri = null, external) {
     const doc = documents.get(uri);
     return doc && syncedWithClangd(doc);
 }
-async function collectLocalDiagnostics(uri, text, compilerText, settings, trigger) {
-    const runOnType = settings.diagnosticsOnType;
-    const runOnSave = settings.diagnosticsOnSave;
-    const runQuick = trigger === 'open' ||
-        (trigger === 'change' && runOnType) ||
-        (trigger === 'save' && runOnSave);
-    const quick = runQuick ? (0, diagnostics_1.quickValidate)(text) : [];
+async function collectLocalDiagnostics(uri, text, compilerText, settings) {
+    // The caller already filtered edits and saves. Opening or refreshing a
+    // file must recheck the selected input under either diagnostic mode.
+    const quick = (0, diagnostics_1.quickValidate)(text);
     const workspaceRoot = toolPolicy.rootForDocument(uri, nativeRoots());
-    const runQcc = compilerText !== null && Boolean(toolPolicy.qccPath) && workspaceRoot &&
-        settings.enableDiagnostics &&
-        ((trigger === 'change' && runOnType) ||
-            (trigger === 'save' && runOnSave) ||
-            (trigger === 'open' && runOnSave));
+    const runQcc = compilerText !== null && toolPolicy.qccPath && workspaceRoot &&
+        settings.enableDiagnostics && (settings.diagnosticsOnType || settings.diagnosticsOnSave);
     if (runQcc) {
         try {
             const compiler = await (0, diagnostics_1.runDiagnostics)(uri, compilerText, { ...mergeSettings(settings), workspaceRoot }, connection.console);
@@ -919,7 +920,14 @@ function nativeReport(uri, settings) {
     const prior = parked || clangdDocuments.get(uri);
     if (!view || !prior || !sameLocation(prior.location, clangdLocation(uri, selectedClangdRoots()))) return null;
     if (settings.diagnosticsOnType) return view.visible;
-    return settings.diagnosticsOnSave ? view.savedView : null;
+    if (!settings.diagnosticsOnSave) return null;
+    // A restart can coincide with enabling a previously hidden save-only
+    // view. Use the matching report even if it was never shown before.
+    const saved = savedDocuments.get(documents.get(uri));
+    if (saved?.text != null && view.saved?.version === saved.version &&
+        sameFile(saved.location, prior.location)) view.savedView = view.saved;
+    view.visible = view.savedView;
+    return view.savedView;
 }
 
 function currentBuffer(checked, document) {
@@ -1019,7 +1027,22 @@ function savedSnapshot(document, location) {
     const saved = savedDocuments.get(document);
     // Temporary exclusion does not move the file. A missing file or a
     // changed link requires a new open or save, even at the same version.
-    if (!saved?.location) return saved;
+    if (!saved) return;
+    if (!saved.location) {
+        // A new file can appear without didSave. Only the original, unchanged
+        // revision may acquire its first binding, and only if the bytes match.
+        if (saved.version !== document.version) return saved;
+        const first = location || toolPolicy.documentLocation(document.uri, nativeRoots());
+        if (!first) return saved;
+        const text = document.getText();
+        if (!toolPolicy.matchesDisk(first, text)) {
+            savedDocuments.delete(document);
+            return;
+        }
+        saved.location = first;
+        saved.text = text;
+        return saved;
+    }
     if (saved.text !== null && sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
     savedDocuments.delete(document);
     // A file can return before the settings response. Retire the native
@@ -1057,10 +1080,6 @@ function forwardDocument(document, trigger) {
     if (!location) return;
     restartReports.delete(uri);
     const saved = sameFile(snapshot?.location, location) ? snapshot : null;
-    if (!saved && snapshot?.version === version) {
-        // A clean buffer can become eligible for the first time after opening.
-        savedDocuments.set(document, { version, location, text: document.getText() });
-    }
 
     const update = (revision, text, options = {}) => {
         const nativeVersion = nextNativeVersion(uri, revision);

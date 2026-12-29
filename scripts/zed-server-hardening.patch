@@ -697,7 +697,7 @@ index 8d9b380..5e9e500 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..0fb7396 100644
+index 86541d9..980a89d 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -797,7 +797,7 @@ index 86541d9..0fb7396 100644
          }
      };
      if (hasWorkspaceFolderCapability) {
-@@ -164,101 +181,165 @@ connection.onInitialize((params) => {
+@@ -164,121 +181,183 @@ connection.onInitialize((params) => {
   * Server initialized
   */
  connection.onInitialized(async () => {
@@ -892,6 +892,11 @@ index 86541d9..0fb7396 100644
 +    if (generation !== workspaceGeneration) return;
      const qccAvailable = await checkQccAndLog(globalSettings);
 +    if (generation !== workspaceGeneration) return;
++    // The prior generation's checks were cancelled. Start their replacements
++    // even if a new clangd never answers its initialise request.
++    if (revalidate) {
++        for (const document of documents.all()) void validateTextDocument(document, 'open');
++    }
      try {
          await ensureClangd(globalSettings, qccAvailable);
      }
@@ -907,8 +912,6 @@ index 86541d9..0fb7396 100644
 -        void validateTextDocument(document, 'open');
 -    });
 -});
-+    if (!revalidate || generation !== workspaceGeneration) return;
-+    for (const document of documents.all()) void validateTextDocument(document, 'open');
 +}
  /**
   * Get document settings
@@ -1017,28 +1020,33 @@ index 86541d9..0fb7396 100644
 -    return result;
 +    return { request, settings };
  }
-+
- /**
-  * Document opened
-  */
- documents.onDidOpen(event => {
-+    rememberSaved(event.document);
-     symbolIndex.indexDocument(event.document);
+-/**
+- * Document opened
+- */
+-documents.onDidOpen(event => {
+-    symbolIndex.indexDocument(event.document);
 -    forwardDidOpen(event.document);
-+    forwardDocument(event.document, 'open');
-     void validateTextDocument(event.document, 'open');
- });
- /**
-@@ -266,7 +347,7 @@ documents.onDidOpen(event => {
-  */
- documents.onDidChangeContent(change => {
-     symbolIndex.indexDocument(change.document);
+-    void validateTextDocument(event.document, 'open');
+-});
+-/**
+- * Document content changed
+- */
+-documents.onDidChangeContent(change => {
+-    symbolIndex.indexDocument(change.document);
 -    forwardDidChange(change.document);
-+    forwardDocument(change.document, 'change');
-     void validateTextDocument(change.document, 'change');
+-    void validateTextDocument(change.document, 'change');
++
++// TextDocuments emits a content event on open too. Capture the initial saved
++// version first, then send and validate each revision only once.
++documents.onDidOpen(({ document }) => rememberSaved(document));
++documents.onDidChangeContent(({ document }) => {
++    const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
++    symbolIndex.indexDocument(document);
++    forwardDocument(document, trigger);
++    void validateTextDocument(document, trigger);
  });
  /**
-@@ -274,11 +355,14 @@ documents.onDidChangeContent(change => {
+  * Document closed
   */
  documents.onDidClose(event => {
      documentSettings.delete(event.document.uri);
@@ -1055,7 +1063,7 @@ index 86541d9..0fb7396 100644
      connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
      forwardDidClose(event.document);
  });
-@@ -286,25 +370,114 @@ documents.onDidClose(event => {
+@@ -286,25 +365,121 @@ documents.onDidClose(event => {
   * Document saved - run full diagnostics
   */
  documents.onDidSave(async (event) => {
@@ -1149,14 +1157,21 @@ index 86541d9..0fb7396 100644
 +    // A refresh can revisit a dirty editor buffer. Keep local syntax hints
 +    // live, but only send saved text to qcc when on-type checks are off.
 +    const live = settings.diagnosticsOnType && trigger !== 'save';
++    // An open or edit can already have checked this revision while the
++    // refresh was probing qcc. A new settings generation clears this map.
++    if (trigger === 'open' && live && pending?.live && pending.version === version &&
++        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
 +    const savedText = sameFile(saved?.location, checkedLocation) ? saved.text : null;
 +    const compilerText = live ? text : savedText;
 +    // Record the input of this check. A later save, or loss of the path,
 +    // must not hide the completed result while its replacement is pending.
 +    const checkedSave = savedText !== null && (!live || version === saved.version);
-+    const check = { order, generation, location: checkedLocation, checkedSave, version: checkedSave ? saved.version : version };
++    const check = {
++        order, generation, location: checkedLocation, settings, live, checkedSave,
++        version: checkedSave ? saved.version : version
++    };
 +    pendingDiagnostics.set(uri, check);
-+    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings, trigger);
++    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings);
 +    // The compiler read the captured buffer, even if its file has since
 +    // vanished. Keep that result until a newer eligible check takes over.
 +    // With on-type checks enabled, even a save result can be overtaken
@@ -1166,7 +1181,7 @@ index 86541d9..0fb7396 100644
 +    const location = toolPolicy.documentLocation(uri, nativeRoots());
 +    // A save-only refresh can compile an older revision than its quick checks.
 +    const checked = {
-+        ...check, ...diagnostics, settings,
++        ...check, ...diagnostics,
 +        interrupted: !sameLocation(checkedLocation, location)
 +    };
 +    localDiagnostics.set(uri, checked);
@@ -1183,7 +1198,7 @@ index 86541d9..0fb7396 100644
  }
  function mergeStringArrays(primary, secondary) {
      if (!secondary || secondary.length === 0) {
-@@ -321,51 +494,68 @@ function mergeStringArrays(primary, secondary) {
+@@ -321,51 +496,81 @@ function mergeStringArrays(primary, secondary) {
      }
      return merged;
  }
@@ -1203,8 +1218,21 @@ index 86541d9..0fb7396 100644
 +function nativeToolsAllowed() {
 +    return toolPolicy.allowsWorkspace(nativeRoots());
 +}
++// Only fixed messages enter this set. Never echo client values or project paths.
++const policyNotices = new Set();
++function explainOnce(message) {
++    if (policyNotices.has(message)) return;
++    policyNotices.add(message);
++    connection.console.info(message);
++}
 +function mergeSettings(base, partial = {}) {
 +    partial = partial || {};
++    if (partial.qccPath !== undefined || partial.basiliskPath !== undefined ||
++        ['path', 'args', 'compileCommandsDir', 'fallbackFlags'].some(key => partial.clangd?.[key] !== undefined)) {
++        explainOnce('The server ignores client launch settings (qccPath, basiliskPath, clangd.path, clangd.args, ' +
++            'clangd.compileCommandsDir and clangd.fallbackFlags). Use BASILISK_QCC_PATH, BASILISK_CLANGD_PATH ' +
++            'and BASILISK in the editor environment for trusted paths.');
++    }
 +    const flags = partial.qcc?.includePaths;
 +    const includePaths = Array.isArray(flags) ? flags.filter(x => typeof x === 'string') : [];
      return {
@@ -1288,7 +1316,7 @@ index 86541d9..0fb7396 100644
  }
  function resolveQccIncludePaths(settings, baseDir) {
      const includePaths = settings.qcc?.includePaths ?? [];
-@@ -381,45 +571,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+@@ -381,45 +586,25 @@ function resolveQccIncludePaths(settings, baseDir) {
          }
      };
  }
@@ -1350,14 +1378,21 @@ index 86541d9..0fb7396 100644
      try {
          await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
      }
-@@ -428,29 +598,9 @@ async function refreshBasiliskDocumentation(settings) {
+@@ -428,29 +613,21 @@ async function refreshBasiliskDocumentation(settings) {
          connection.console.warn(message);
      }
  }
 -function shouldIndexIncludePath(includePath, workspaceRoot, basiliskRoot) {
 -    if (!includePath) {
--        return false;
--    }
++async function checkQccAndLog(settings) {
++    if (!nativeToolsAllowed()) {
++        let reason = 'A workspace folder is unapproved or unavailable.';
++        if (!process.env.BASILISK_QCC_TRUSTED_ROOTS) reason = 'No trusted roots configured.';
++        else if (!toolPolicy.hasTrustedRoots) reason = 'No configured trusted root resolves to a directory.';
++        else if (!workspaceFolders.length) reason = 'No workspace folder is open.';
++        explainOnce(reason + ' Using local features only. BASILISK_QCC_TRUSTED_ROOTS must list every trusted workspace folder by absolute path.');
+         return false;
+     }
 -    if (path.basename(includePath) === 'src-local') {
 -        return true;
 -    }
@@ -1373,16 +1408,19 @@ index 86541d9..0fb7396 100644
 -    const relative = path.relative(root, candidate);
 -    if (relative === '') {
 -        return true;
--    }
++    if (!toolPolicy.clangdPath) explainOnce('clangd is disabled. BASILISK_CLANGD_PATH must be an absolute path.');
++    if (!toolPolicy.qccPath) {
++        explainOnce('Compiler checks are disabled. BASILISK_QCC_PATH must be an absolute path.');
++        return false;
+     }
 -    return !relative.startsWith('..') && !path.isAbsolute(relative);
 -}
- async function checkQccAndLog(settings) {
-+    if (!nativeToolsAllowed() || !toolPolicy.qccPath) return false;
+-async function checkQccAndLog(settings) {
 +    settings = mergeSettings(settings);
      const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
      const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
      if (!settings.enableDiagnostics) {
-@@ -458,7 +608,7 @@ async function checkQccAndLog(settings) {
+@@ -458,7 +635,7 @@ async function checkQccAndLog(settings) {
      }
      if (!qccAvailable) {
          connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
@@ -1391,7 +1429,7 @@ index 86541d9..0fb7396 100644
      }
      else {
          const label = resolvedQccPath || settings.qccPath;
-@@ -467,16 +617,60 @@ async function checkQccAndLog(settings) {
+@@ -467,25 +644,70 @@ async function checkQccAndLog(settings) {
      return qccAvailable;
  }
  function getWorkspaceRootPath() {
@@ -1403,7 +1441,14 @@ index 86541d9..0fb7396 100644
 -    }
 -    return null;
 +    return workspaceFolders.length ? localFilePath(workspaceFolders[0].uri) : null;
-+}
+ }
+-function buildClangdConfigKey(settings, args, compileCommandsDir) {
+-    return JSON.stringify({
+-        path: settings.clangd.path,
+-        args,
+-        compileCommandsDir,
+-        fallbackFlags: settings.clangd.fallbackFlags
+-    });
 +function selectedClangdRoots() {
 +    const roots = nativeRoots();
 +    const selected = new Map();
@@ -1416,7 +1461,7 @@ index 86541d9..0fb7396 100644
 +        if (project.clangd.enabled) selected.set(uri, root);
 +    }
 +    return selected;
-+}
+ }
 +
 +// Two missing paths can share local settings, never native membership.
 +function sameScope(left, right) {
@@ -1429,8 +1474,7 @@ index 86541d9..0fb7396 100644
 +
 +function sameLocation(left, right) {
 +    return sameFile(left, right) && left.root === right.root && left.targetRoot === right.targetRoot;
- }
--function buildClangdConfigKey(settings, args, compileCommandsDir) {
++}
 +
 +// Directory links follow the physical project. For a file link, both
 +// physical projects must be selected and each directory must allow forwarding.
@@ -1454,15 +1498,6 @@ index 86541d9..0fb7396 100644
 +    return sent && sent.version === doc.version && sameLocation(sent.location, clangdLocation(doc.uri));
 +}
 +
-+function buildClangdConfigKey(settings, args, compileCommandsDir, roots) {
-     return JSON.stringify({
-+        roots: Array.from(roots),
-         path: settings.clangd.path,
-         args,
-         compileCommandsDir,
-@@ -484,8 +678,18 @@ function buildClangdConfigKey(settings, args, compileCommandsDir) {
-     });
- }
  async function ensureClangd(settings, qccAvailable) {
 +    const request = ++clangdRequest;
 +    const generation = workspaceGeneration;
@@ -1480,7 +1515,7 @@ index 86541d9..0fb7396 100644
      if (!shouldEnable) {
          await stopClangd();
          return;
-@@ -493,11 +697,16 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -493,125 +715,273 @@ async function ensureClangd(settings, qccAvailable) {
      if (!initializeParams) {
          return;
      }
@@ -1492,19 +1527,25 @@ index 86541d9..0fb7396 100644
 +    }
 +    const [rootUri, rootPath] = roots.entries().next().value;
      const basiliskRoot = (0, clangdConfig_1.resolveBasiliskRoot)(settings, rootPath);
-     const compileCommandsDir = (0, clangdConfig_1.resolvePathSetting)(clangdSettings.compileCommandsDir, rootPath) ||
-         (basiliskRoot ? basiliskRoot : '');
+-    const compileCommandsDir = (0, clangdConfig_1.resolvePathSetting)(clangdSettings.compileCommandsDir, rootPath) ||
+-        (basiliskRoot ? basiliskRoot : '');
 -    const args = [...clangdSettings.args];
-+    const args = ['--enable-config=false'];
-     if (compileCommandsDir) {
-         args.push(`--compile-commands-dir=${compileCommandsDir}`);
-     }
-@@ -509,109 +718,262 @@ async function ensureClangd(settings, qccAvailable) {
-             ...settings.clangd,
-             fallbackFlags
-         }
+-    if (compileCommandsDir) {
+-        args.push(`--compile-commands-dir=${compileCommandsDir}`);
+-    }
+-    const derivedFallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
+-    const fallbackFlags = (0, clangdConfig_1.mergeFlags)(clangdSettings.fallbackFlags, derivedFallbackFlags);
+-    const nextKey = buildClangdConfigKey({
+-        ...settings,
+-        clangd: {
+-            ...settings.clangd,
+-            fallbackFlags
+-        }
 -    }, args, compileCommandsDir);
-+    }, args, compileCommandsDir, roots);
++    const args = ['--enable-config=false'];
++    if (basiliskRoot) args.push(`--compile-commands-dir=${basiliskRoot}`);
++    const fallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
++    const nextKey = JSON.stringify({ roots: Array.from(roots), clangdPath, args, fallbackFlags });
      if (clangdClient && clangdConfigKey === nextKey && clangdClient.isReady()) {
 +        clangdGeneration = generation;
 +        // The file can disappear or return without an editor notification.
@@ -1564,15 +1605,6 @@ index 86541d9..0fb7396 100644
 -            let nextDiagnostics = [];
 -            if (settings.clangd.diagnosticsMode === 'none') {
 -                nextDiagnostics = [];
--            }
--            else if (settings.clangd.diagnosticsMode === 'filtered') {
--                const document = documents.get(uri);
--                nextDiagnostics = document
--                    ? (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, document.getText())
--                    : normalized;
--            }
--            else {
--                nextDiagnostics = normalized;
 +        // Cache both views against this revision before configuration can
 +        // change. clangd may never send another report for an unchanged file.
 +        const text = current ? doc.getText() : snapshot.text;
@@ -1589,6 +1621,15 @@ index 86541d9..0fb7396 100644
 +                warnedUnversioned = true;
 +                connection.console.warn('Save-only mode needs versioned diagnostics. Ignoring unversioned clangd reports.');
              }
+-            else if (settings.clangd.diagnosticsMode === 'filtered') {
+-                const document = documents.get(uri);
+-                nextDiagnostics = document
+-                    ? (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, document.getText())
+-                    : normalized;
+-            }
+-            else {
+-                nextDiagnostics = normalized;
+-            }
 -            clangdDiagnostics.set(uri, nextDiagnostics);
 -            if (settings.diagnosticsOnType) {
 -                publishDiagnostics(uri, settings);
@@ -1677,6 +1718,18 @@ index 86541d9..0fb7396 100644
  }
 -async function collectLocalDiagnostics(document, settings, trigger) {
 -    const diagnostics = [];
+-    const runOnType = settings.diagnosticsOnType;
+-    const runOnSave = settings.diagnosticsOnSave;
+-    const runQuick = trigger === 'open' ||
+-        (trigger === 'change' && runOnType) ||
+-        (trigger === 'save' && runOnSave);
+-    if (runQuick) {
+-        diagnostics.push(...(0, diagnostics_1.quickValidate)(document.getText()));
+-    }
+-    const runQcc = settings.enableDiagnostics &&
+-        ((trigger === 'change' && runOnType) ||
+-            (trigger === 'save' && runOnSave) ||
+-            (trigger === 'open' && runOnSave));
 +function coversWorkspace(external) {
 +    const roots = nativeRoots();
 +    if (!roots.every(root => clangdRoots.has(root))) return false;
@@ -1708,23 +1761,13 @@ index 86541d9..0fb7396 100644
 +    const doc = documents.get(uri);
 +    return doc && syncedWithClangd(doc);
 +}
-+async function collectLocalDiagnostics(uri, text, compilerText, settings, trigger) {
-     const runOnType = settings.diagnosticsOnType;
-     const runOnSave = settings.diagnosticsOnSave;
-     const runQuick = trigger === 'open' ||
-         (trigger === 'change' && runOnType) ||
-         (trigger === 'save' && runOnSave);
--    if (runQuick) {
--        diagnostics.push(...(0, diagnostics_1.quickValidate)(document.getText()));
--    }
--    const runQcc = settings.enableDiagnostics &&
-+    const quick = runQuick ? (0, diagnostics_1.quickValidate)(text) : [];
++async function collectLocalDiagnostics(uri, text, compilerText, settings) {
++    // The caller already filtered edits and saves. Opening or refreshing a
++    // file must recheck the selected input under either diagnostic mode.
++    const quick = (0, diagnostics_1.quickValidate)(text);
 +    const workspaceRoot = toolPolicy.rootForDocument(uri, nativeRoots());
-+    const runQcc = compilerText !== null && Boolean(toolPolicy.qccPath) && workspaceRoot &&
-+        settings.enableDiagnostics &&
-         ((trigger === 'change' && runOnType) ||
-             (trigger === 'save' && runOnSave) ||
-             (trigger === 'open' && runOnSave));
++    const runQcc = compilerText !== null && toolPolicy.qccPath && workspaceRoot &&
++        settings.enableDiagnostics && (settings.diagnosticsOnType || settings.diagnosticsOnSave);
      if (runQcc) {
          try {
 -            const compilerDiagnostics = await (0, diagnostics_1.runDiagnostics)(document.uri, document.getText(), settings, connection.console);
@@ -1739,10 +1782,7 @@ index 86541d9..0fb7396 100644
      }
 -    return diagnostics;
 +    return { quick, compiler: [] };
- }
--function publishDiagnostics(uri, settings) {
--    const clangd = clangdDiagnostics.get(uri) || [];
--    const local = localDiagnostics.get(uri) || [];
++}
 +function diagnosticsFor(document) {
 +    const { uri } = document;
 +    if (!clangdDiagnostics.has(uri)) {
@@ -1751,7 +1791,10 @@ index 86541d9..0fb7396 100644
 +        clangdDiagnostics.set(uri, cache);
 +    }
 +    return clangdDiagnostics.get(uri);
-+}
+ }
+-function publishDiagnostics(uri, settings) {
+-    const clangd = clangdDiagnostics.get(uri) || [];
+-    const local = localDiagnostics.get(uri) || [];
 +function nativeReport(uri, settings) {
 +    if (shouldProxyToClangd(settings, uri)) {
 +        return clangdDiagnostics.get(uri)?.display(settings, documents.get(uri).version);
@@ -1764,7 +1807,14 @@ index 86541d9..0fb7396 100644
 +    const prior = parked || clangdDocuments.get(uri);
 +    if (!view || !prior || !sameLocation(prior.location, clangdLocation(uri, selectedClangdRoots()))) return null;
 +    if (settings.diagnosticsOnType) return view.visible;
-+    return settings.diagnosticsOnSave ? view.savedView : null;
++    if (!settings.diagnosticsOnSave) return null;
++    // A restart can coincide with enabling a previously hidden save-only
++    // view. Use the matching report even if it was never shown before.
++    const saved = savedDocuments.get(documents.get(uri));
++    if (saved?.text != null && view.saved?.version === saved.version &&
++        sameFile(saved.location, prior.location)) view.savedView = view.saved;
++    view.visible = view.savedView;
++    return view.savedView;
 +}
 +
 +function currentBuffer(checked, document) {
@@ -1822,7 +1872,7 @@ index 86541d9..0fb7396 100644
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
      connection.sendDiagnostics({ uri, diagnostics: limited });
-@@ -637,50 +999,132 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +1007,143 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1836,14 +1886,48 @@ index 86541d9..0fb7396 100644
 -            languageId: document.languageId,
 -            version: document.version,
 -            text: document.getText()
--        }
--    });
 +// A workspace restart clears reports. It must not turn unsaved edits into
 +// the initial saved text. Never replay a snapshot at a different location.
 +function rememberSaved(document) {
 +    const { uri, version } = document;
 +    const location = toolPolicy.savedLocation(uri);
 +    savedDocuments.set(document, { version, location, text: location ? document.getText() : null });
++}
++
++// A lookup can be the only observation of a broken link or a missing
++// file. Completed diagnostics may still describe the open editor buffer,
++// but its saved text must never be staged or replayed at a later target.
++function observeFile(uri, location) {
++    const saved = savedDocuments.get(documents.get(uri));
++    if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
++}
++
++function savedSnapshot(document, location) {
++    const saved = savedDocuments.get(document);
++    // Temporary exclusion does not move the file. A missing file or a
++    // changed link requires a new open or save, even at the same version.
++    if (!saved) return;
++    if (!saved.location) {
++        // A new file can appear without didSave. Only the original, unchanged
++        // revision may acquire its first binding, and only if the bytes match.
++        if (saved.version !== document.version) return saved;
++        const first = location || toolPolicy.documentLocation(document.uri, nativeRoots());
++        if (!first) return saved;
++        const text = document.getText();
++        if (!toolPolicy.matchesDisk(first, text)) {
++            savedDocuments.delete(document);
++            return;
+         }
+-    });
++        saved.location = first;
++        saved.text = text;
++        return saved;
++    }
++    if (saved.text !== null && sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
++    savedDocuments.delete(document);
++    // A file can return before the settings response. Retire the native
++    // copy too, so reopening the same version asks for fresh diagnostics.
++    forwardDidClose(document, true);
  }
 -function forwardDidChange(document) {
 -    if (!clangdClient) {
@@ -1861,28 +1945,6 @@ index 86541d9..0fb7396 100644
 -        ]
 -    });
 +
-+// A lookup can be the only observation of a broken link or a missing
-+// file. Completed diagnostics may still describe the open editor buffer,
-+// but its saved text must never be staged or replayed at a later target.
-+function observeFile(uri, location) {
-+    const saved = savedDocuments.get(documents.get(uri));
-+    if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
-+}
-+
-+function savedSnapshot(document, location) {
-+    const saved = savedDocuments.get(document);
-+    // Temporary exclusion does not move the file. A missing file or a
-+    // changed link requires a new open or save, even at the same version.
-+    if (!saved?.location) return saved;
-+    if (saved.text !== null && sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
-+    savedDocuments.delete(document);
-+    // A file can return before the settings response. Retire the native
-+    // copy too, so reopening the same version asks for fresh diagnostics.
-+    forwardDidClose(document, true);
- }
--function forwardDidClose(document) {
--    if (!clangdClient) {
-+
 +// An editor may restart its version count on reopen. Keep native versions
 +// increasing per path until the client exits, including across didClose.
 +function nextNativeVersion(uri, version) {
@@ -1891,7 +1953,9 @@ index 86541d9..0fb7396 100644
 +    const next = previous === undefined ? version : Math.max(previous + 1, version);
 +    nativeVersions.set(file, next);
 +    return next;
-+}
+ }
+-function forwardDidClose(document) {
+-    if (!clangdClient) {
 +
 +function forwardDocument(document, trigger) {
 +    const { uri, languageId, version } = document;
@@ -1916,10 +1980,6 @@ index 86541d9..0fb7396 100644
 +    if (!location) return;
 +    restartReports.delete(uri);
 +    const saved = sameFile(snapshot?.location, location) ? snapshot : null;
-+    if (!saved && snapshot?.version === version) {
-+        // A clean buffer can become eligible for the first time after opening.
-+        savedDocuments.set(document, { version, location, text: document.getText() });
-+    }
 +
 +    const update = (revision, text, options = {}) => {
 +        const nativeVersion = nextNativeVersion(uri, revision);
@@ -1993,7 +2053,7 @@ index 86541d9..0fb7396 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +1158,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +1177,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -2039,7 +2099,7 @@ index 86541d9..0fb7396 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +1182,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +1201,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -2048,7 +2108,7 @@ index 86541d9..0fb7396 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +1269,74 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1288,74 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -2139,7 +2199,7 @@ index 86541d9..0fb7396 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1361,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1380,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -2171,7 +2231,7 @@ index 86541d9..0fb7396 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1383,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1402,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -2202,7 +2262,7 @@ index 86541d9..0fb7396 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1406,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1425,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -2234,7 +2294,7 @@ index 86541d9..0fb7396 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1424,38 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1443,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -2300,7 +2360,7 @@ index 86541d9..0fb7396 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1522,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1541,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');

@@ -102,15 +102,26 @@ function createPolicy(env, observeFile) {
         const entry = inspectLocation(uri, approvedRoots(uris));
         return entry && !entry.root && !entry.targetRoot ? entry : null;
     }
+    function matchesDisk(location, text) {
+        try {
+            const file = fs.statSync(location.target);
+            return file.isFile() && file.size === Buffer.byteLength(text) &&
+                fs.readFileSync(location.target).equals(Buffer.from(text));
+        } catch {
+            return false;
+        }
+    }
     function rootForDocument(uri, roots) {
         return documentLocation(uri, roots)?.root ?? null;
     }
     return {
+        hasTrustedRoots: allowed.size > 0,
         allowsWorkspace: uris => approvedRoots(uris) !== null,
         allowsDocument: (uri, roots) => rootForDocument(uri, roots) !== null,
         approvedRoots,
         documentLocation,
         savedLocation,
+        matchesDisk,
         externalLocation,
         rootForPath,
         rootForDocument,
