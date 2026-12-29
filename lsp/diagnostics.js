@@ -237,8 +237,11 @@ async function runDiagnostics(documentUri, content, settings, logger) {
     const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir, settings.workspaceRoot);
     try {
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basilisk-qcc-'));
-        const tempBase = 'input.c';
+        // Reuse the private directory's unique suffix so a quoted project
+        // include such as "input.c" cannot select the translation unit itself.
+        const tempBase = path.basename(tempDir).replaceAll('-', '_') + '.c';
         const tempFile = path.join(tempDir, tempBase);
+        const physicalFile = path.join(fs.realpathSync(tempDir), tempBase);
         fs.writeFileSync(tempFile, content, { flag: 'wx', mode: 0o600 });
         // Build qcc command. Use the basename and run from the temp directory so
         // qcc can generate its intermediate -cpp.c file alongside the input.
@@ -262,7 +265,9 @@ async function runDiagnostics(documentUri, content, settings, logger) {
                 continue;
             }
             seen.add(includeDir);
-            args.push('-I', includeDir);
+            // qcc resolves quoted includes before invoking the C compiler.
+            // Its own search recognises the directory attached to -I.
+            args.push('-I' + includeDir);
         }
         args.push(tempBase);
         // Set up environment
@@ -282,7 +287,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         // Compiler output uses paths relative to its staging directory.
         for (const parsed of parsedDiagnostics) {
             const source = path.resolve(tempDir, parsed.file);
-            if (source === tempFile || source === originalPath) {
+            if (source === tempFile || source === physicalFile || source === originalPath) {
                 const diagnostic = createDiagnostic(parsed);
                 diagnostics.push(diagnostic);
                 if (diagnostics.length >= settings.maxNumberOfProblems) {

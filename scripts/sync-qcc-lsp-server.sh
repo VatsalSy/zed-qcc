@@ -37,6 +37,15 @@ check_modules() {
     printf 'Expected a regular %s directory: %q\n' "$kind" "$root" >&2
     return 1
   fi
+  # Copying in place would also overwrite a backup linked to the same inode.
+  if [[ "$kind" == destination ]]; then
+    local shared
+    shared=$(find "$root" -type f -links +1 -print)
+    if [[ -n "$shared" ]]; then
+      printf 'Unexpected destination module with multiple links: %q\n' "$shared" >&2
+      return 1
+    fi
+  fi
   find "$root" ! -type d -print0 |
     while IFS= read -r -d '' file; do
       if [[ ! -L "$file" && -f "$file" ]]; then

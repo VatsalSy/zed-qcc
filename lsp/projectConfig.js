@@ -90,9 +90,14 @@ function findLocalEntry(startDir, name, root, directory) {
             const candidate = path.join(current, name);
             if (fs.existsSync(candidate)) {
                 const target = fs.realpathSync(candidate);
-                if (!contains(root, target)) return null;
-                const stat = fs.statSync(target);
-                if (directory ? stat.isDirectory() : stat.isFile()) return { target, baseDir: current };
+                if (contains(root, target)) {
+                    const stat = fs.statSync(target);
+                    if (directory ? stat.isDirectory() : stat.isFile()) return { target, baseDir: current };
+                } else if (directory) {
+                    return null;
+                }
+                // An excluded configuration cannot mask a parent's opt-out.
+                // Continue only as far as the normal discovery boundary.
             }
             if (current === root || fs.existsSync(path.join(current, '.git'))) return null;
             const parent = path.dirname(current);

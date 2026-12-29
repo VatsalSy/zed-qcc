@@ -95,6 +95,23 @@ test('the recorded qcc-lsp build syncs inside a Git checkout', async t => {
     await t.test('rejects an obsolete destination module', rejectWithoutChanges);
     fs.unlinkSync(obsolete);
 
+    for (const name of ['server.js', 'UPSTREAM.txt']) {
+        await t.test(`rejects a hard-linked destination ${name}`, t => {
+            const file = path.join(live, name);
+            const backup = path.join(tmp, `${name}.bak`);
+            const current = fs.readFileSync(file);
+            fs.writeFileSync(file, '// old snapshot\n');
+            fs.linkSync(file, backup);
+            t.after(() => {
+                fs.unlinkSync(backup);
+                fs.writeFileSync(file, current);
+            });
+            rejectWithoutChanges();
+            assert.equal(fs.readFileSync(backup, 'utf8'), '// old snapshot\n');
+            assert.equal(fs.statSync(file).ino, fs.statSync(backup).ino);
+        });
+    }
+
     await t.test('rejects a symlinked destination module', () => {
         const target = path.join(tmp, 'private.js');
         const link = path.join(live, 'server.js');

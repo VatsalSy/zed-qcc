@@ -122,6 +122,7 @@ function createPolicy(env) {
 // until the editor selects a diagnostic view or saves another revision.
 class DiagnosticCache {
     visible = null;
+    savedView = null;
     latest = null;
     saved = null;
     requested = null;
@@ -129,19 +130,26 @@ class DiagnosticCache {
     refresh(version) {
         if (this.requested === version) return;
         this.requested = version;
-        this.saved = this.latest?.version === version ? this.latest : null;
+        this.saved = this.latest?.confirmed && this.latest.version === version ? this.latest : null;
     }
 
     restore(previous) {
         this.visible = previous.visible;
+        this.savedView = previous.savedView;
         if (previous.saved?.version === this.requested) this.saved = previous.saved;
     }
 
-    record(version, all, filtered, currentVersion) {
-        const report = { version, all, filtered };
-        if (version === currentVersion) this.latest = report;
-        if (version === this.requested) this.saved = report;
+    record(version, all, filtered, currentVersion, confirmed = true) {
+        const report = { version, all, filtered, confirmed };
+        // An unversioned reply is provisional, even after a synchronised edit.
+        if (version === currentVersion && (confirmed || !this.hasReport(version))) this.latest = report;
+        if (confirmed && version === this.requested) this.saved = report;
         return report;
+    }
+
+    hasReport(version) {
+        return this.saved?.version === version ||
+            (this.latest?.confirmed && this.latest.version === version);
     }
 
     match(settings, version) {
@@ -151,7 +159,10 @@ class DiagnosticCache {
 
     display(settings, version) {
         if (!settings.diagnosticsOnType && !settings.diagnosticsOnSave) return null;
-        this.visible = this.match(settings, version) || this.visible;
+        // Displaying an edit on type cannot replace the save-only fallback.
+        if (this.saved) this.savedView = this.saved;
+        this.visible = settings.diagnosticsOnType
+            ? this.match(settings, version) || this.visible : this.savedView;
         return this.visible;
     }
 }

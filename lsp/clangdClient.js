@@ -20,6 +20,7 @@ class ClangdClient {
     readyPromise = null;
     onDiagnosticsCallback = null;
     onLogCallback = null;
+    onDisconnectCallback = null;
     constructor(config, logger) {
         this.config = config;
         this.logger = logger;
@@ -29,6 +30,9 @@ class ClangdClient {
     }
     onLog(callback) {
         this.onLogCallback = callback;
+    }
+    onDisconnect(callback) {
+        this.onDisconnectCallback = callback;
     }
     isReady() {
         return this.ready;
@@ -60,6 +64,7 @@ class ClangdClient {
             this.process = null;
             for (const pending of this.pending.values()) pending.reject(error);
             this.pending.clear();
+            this.onDisconnectCallback?.();
         };
         child.on('error', error => {
             this.logger.warn(`clangd process error: ${error.message}`);
@@ -151,7 +156,17 @@ class ClangdClient {
             processId: process.pid,
             rootUri: this.config.rootUri,
             workspaceFolders: this.config.workspaceFolders || undefined,
-            capabilities: initParams.capabilities,
+            // This client, independently of the editor, matches diagnostics by revision.
+            capabilities: {
+                ...initParams.capabilities,
+                textDocument: {
+                    ...initParams.capabilities?.textDocument,
+                    publishDiagnostics: {
+                        ...initParams.capabilities?.textDocument?.publishDiagnostics,
+                        versionSupport: true
+                    }
+                }
+            },
             initializationOptions
         };
         const result = await this.requestInternal('initialize', params, true).catch((error) => {

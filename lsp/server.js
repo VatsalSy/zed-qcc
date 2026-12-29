@@ -181,7 +181,6 @@ connection.onInitialized(async () => {
             const removed = new Set(event.removed.map(folderKey));
             workspaceFolders = workspaceFolders.filter(folder => !removed.has(folderKey(folder))).concat(event.added);
             const generation = invalidateSettings();
-            localDiagnostics.clear();
             void refreshWorkspace(generation).catch(error => {
                 connection.console.error(`Failed to refresh language tools: ${error.message}`);
             });
@@ -195,6 +194,8 @@ connection.onInitialized(async () => {
 });
 
 function invalidateSettings() {
+    // Observe changes even if qcc is the only tool and no edit follows.
+    for (const doc of documents.all()) savedSnapshot(doc);
     documentSettings.clear();
     projectAccess.clear();
     pendingDiagnostics.clear();
@@ -351,10 +352,21 @@ documents.onDidSave(async (event) => {
     void validateTextDocument(event.document, 'save');
 });
 async function refreshWorkspace(generation) {
-    const stopping = stopClangd();
-    // Clear results from the previous workspace even for unchanged documents.
-    for (const doc of documents.all()) {
-        connection.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
+    const stopping = stopClangd(true);
+    const roots = selectedClangdRoots();
+    for (const { uri } of documents.all()) {
+        // Clear withdrawn files immediately. An unchanged sibling keeps its
+        // last view until its replacement reports for the saved revision.
+        const previous = restartReports.get(uri);
+        const retained = sameLocation(previous?.location, clangdLocation(uri, roots));
+        if (retained) previous.saved = null;
+        else restartReports.delete(uri);
+        const local = localDiagnostics.get(uri);
+        const sameProject = sameLocation(local?.location, toolPolicy.documentLocation(uri, nativeRoots()));
+        if (!sameProject) localDiagnostics.delete(uri);
+        if (!retained && (!sameProject || previous || !local.compiler.length)) {
+            connection.sendDiagnostics({ uri, diagnostics: [] });
+        }
     }
     await stopping;
     if (generation !== workspaceGeneration) return;
@@ -370,6 +382,7 @@ async function validateTextDocument(document, trigger) {
     // TextDocuments updates the same object in place. A delayed save must
     // validate the saved contents, not the next edit.
     const text = document.getText();
+    const saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
     const order = ++nextValidation;
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
     if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
@@ -381,7 +394,11 @@ async function validateTextDocument(document, trigger) {
     if (trigger === 'save' && !settings.diagnosticsOnSave) return;
     // Only eligible checks can supersede a saved result.
     pendingDiagnostics.set(uri, order);
-    const diagnostics = await collectLocalDiagnostics(uri, text, settings, trigger);
+    // A refresh can revisit a dirty editor buffer. Keep local syntax hints
+    // live, but only send saved text to qcc when on-type checks are off.
+    const compilerText = settings.diagnosticsOnType && trigger !== 'save'
+        ? text : sameFile(saved?.location, checkedLocation) ? saved.text : null;
+    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings, trigger);
     // The compiler read the captured buffer, even if its file has since
     // vanished. Keep that result until a newer eligible check takes over.
     if (!stillOpen() || pendingDiagnostics.get(uri) !== order) return;
@@ -565,10 +582,10 @@ function sameLocation(left, right) {
 
 // Directory links follow the physical project. For a file link, both
 // physical projects must be selected and each directory must allow forwarding.
-function clangdLocation(uri) {
+function clangdLocation(uri, roots = clangdRoots) {
     const location = toolPolicy.documentLocation(uri, nativeRoots());
     if (!location) return null;
-    const selected = new Set(clangdRoots.values());
+    const selected = new Set(roots.values());
     if (!selected.has(location.root) || !selected.has(location.targetRoot)) return null;
     const cached = projectAccess.get(uri);
     if (sameLocation(cached?.location, location)) return cached.enabled ? location : null;
@@ -653,6 +670,7 @@ async function ensureClangd(settings, qccAvailable) {
     }, connection.console);
     clangdClient = client;
     clangdRoots = roots;
+    let warnedUnversioned = false;
     client.onDiagnostics((reportedUri, diagnostics, version) => {
         const doc = openDocument(documents, reportedUri);
         if (!doc || client !== clangdClient) return;
@@ -678,13 +696,18 @@ async function ensureClangd(settings, qccAvailable) {
         // change. clangd may never send another report for an unchanged file.
         const text = current ? doc.getText() : snapshot.text;
         const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, text);
-        const report = cache.record(revision, normalized, filtered, doc.version);
+        const report = cache.record(revision, normalized, filtered, doc.version, Number.isInteger(version));
         const generation = workspaceGeneration;
         const relevant = () => generation === workspaceGeneration && client === clangdClient &&
             documents.get(uri) === doc && clangdDiagnostics.get(uri) === cache &&
             (cache.saved === report || (cache.latest === report && doc.version === revision));
         void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
             if (!settings || !relevant() || !currentSettings(uri, request) || !syncedWithClangd(doc)) return;
+            if (!report.confirmed && !warnedUnversioned && settings.diagnosticsOnSave &&
+                !settings.diagnosticsOnType && settings.clangd.diagnosticsMode !== 'none') {
+                warnedUnversioned = true;
+                connection.console.warn('Save-only mode needs versioned diagnostics. Ignoring unversioned clangd reports.');
+            }
             if (cache.match(settings, doc.version) === report) publishDiagnostics(uri, settings);
         });
     });
@@ -700,11 +723,14 @@ async function ensureClangd(settings, qccAvailable) {
         }
         clangdGeneration = generation;
         clangdConfigKey = nextKey;
+        client.onDisconnect(() => {
+            if (client === clangdClient) void stopClangd(clangdGeneration !== workspaceGeneration);
+        });
         for (const doc of documents.all()) forwardDocument(doc, 'refresh');
     }
     catch (error) {
         if (client !== clangdClient) return;
-        await stopClangd(true);
+        await stopClangd(generation !== workspaceGeneration);
         throw error;
     }
 }
@@ -717,11 +743,20 @@ async function stopClangd(restarting = false) {
         // An overlapping refresh may run before the next client is ready.
         for (const [uri, sent] of clangdDocuments) {
             const cache = clangdDiagnostics.get(uri);
-            if (cache?.visible || cache?.saved) {
-                restartReports.set(uri, { visible: cache.visible, saved: cache.saved, location: sent.location });
+            if (cache?.visible || cache?.saved || cache?.savedView) {
+                const { visible, saved, savedView } = cache;
+                restartReports.set(uri, { visible, saved, savedView, location: sent.location });
             }
         }
     } else {
+        // A failed or disabled client cannot update its old warnings.
+        // Withdraw only the native view, leaving local and qcc checks intact.
+        for (const uri of new Set([...restartReports.keys(), ...clangdDocuments.keys()])) {
+            const view = restartReports.get(uri) || clangdDiagnostics.get(uri);
+            if (view?.visible || view?.savedView) {
+                publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
+            }
+        }
         restartReports.clear();
     }
     clangdRoots.clear();
@@ -766,7 +801,7 @@ function shouldProxyToClangd(settings, uri = null, external) {
     const doc = documents.get(uri);
     return doc && syncedWithClangd(doc);
 }
-async function collectLocalDiagnostics(uri, text, settings, trigger) {
+async function collectLocalDiagnostics(uri, text, compilerText, settings, trigger) {
     const runOnType = settings.diagnosticsOnType;
     const runOnSave = settings.diagnosticsOnSave;
     const runQuick = trigger === 'open' ||
@@ -774,14 +809,14 @@ async function collectLocalDiagnostics(uri, text, settings, trigger) {
         (trigger === 'save' && runOnSave);
     const quick = runQuick ? (0, diagnostics_1.quickValidate)(text) : [];
     const workspaceRoot = toolPolicy.rootForDocument(uri, nativeRoots());
-    const runQcc = Boolean(toolPolicy.qccPath) && workspaceRoot &&
+    const runQcc = compilerText !== null && Boolean(toolPolicy.qccPath) && workspaceRoot &&
         settings.enableDiagnostics &&
         ((trigger === 'change' && runOnType) ||
             (trigger === 'save' && runOnSave) ||
             (trigger === 'open' && runOnSave));
     if (runQcc) {
         try {
-            const compiler = await (0, diagnostics_1.runDiagnostics)(uri, text, { ...mergeSettings(settings), workspaceRoot }, connection.console);
+            const compiler = await (0, diagnostics_1.runDiagnostics)(uri, compilerText, { ...mergeSettings(settings), workspaceRoot }, connection.console);
             return { quick, compiler };
         }
         catch (error) {
@@ -800,10 +835,24 @@ function diagnosticsFor(document) {
     }
     return clangdDiagnostics.get(uri);
 }
+function nativeReport(uri, settings) {
+    if (shouldProxyToClangd(settings, uri)) {
+        return clangdDiagnostics.get(uri)?.display(settings, documents.get(uri).version);
+    }
+    // A save can finish while a replacement client is still starting.
+    // Displaying an earlier warning never grants permission to send a buffer.
+    if (clangdReady() || !settings.clangd.enabled || settings.clangd.mode === 'disabled') return null;
+    const parked = restartReports.get(uri);
+    const view = parked || clangdDiagnostics.get(uri);
+    const prior = parked || clangdDocuments.get(uri);
+    if (!view || !prior || !sameLocation(prior.location, clangdLocation(uri, selectedClangdRoots()))) return null;
+    if (settings.diagnosticsOnType) return view.visible;
+    return settings.diagnosticsOnSave ? view.savedView : null;
+}
+
 function publishDiagnostics(uri, settings, includeClangd = true) {
     const mode = settings.clangd.diagnosticsMode;
-    const report = includeClangd && mode !== 'none' && shouldProxyToClangd(settings, uri)
-        ? clangdDiagnostics.get(uri)?.display(settings, documents.get(uri).version) : null;
+    const report = includeClangd && mode !== 'none' ? nativeReport(uri, settings) : null;
     const clangd = report ? (mode === 'filtered' ? report.filtered : report.all) : [];
     // Quick checks depend only on the captured text. A compiler result
     // belongs to the project that supplied its headers.
@@ -842,23 +891,28 @@ function dedupeDiagnostics(diagnostics) {
 // the initial saved text. Never replay a snapshot at a different location.
 function rememberSaved(document) {
     const { uri, version } = document;
-    const location = toolPolicy.clangdPath && toolPolicy.savedLocation(uri);
+    const location = toolPolicy.savedLocation(uri);
     savedDocuments.set(document, { version, location, text: location ? document.getText() : null });
+}
+
+function savedSnapshot(document, location) {
+    const saved = savedDocuments.get(document);
+    // Temporary exclusion does not move the file. A missing file or a
+    // changed link requires a new open or save, even at the same version.
+    if (!saved?.location || sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
+    savedDocuments.delete(document);
+    // A file can return before the settings response. Retire the native
+    // copy too, so reopening the same version asks for fresh diagnostics.
+    forwardDidClose(document);
 }
 
 function forwardDocument(document, trigger) {
     const { uri, languageId, version } = document;
     if (trigger !== 'change') projectAccess.delete(uri);
     const ready = clangdReady();
-    const prior = clangdDocuments.get(uri);
     const location = ready ? clangdLocation(uri) : null;
-    const snapshot = savedDocuments.get(document);
-    // A temporary opt-out or folder removal does not move the file. A
-    // missing file or a changed link must invalidate the old saved text.
-    if (snapshot?.location && !sameFile(snapshot.location, location || toolPolicy.savedLocation(uri))) {
-        savedDocuments.set(document, { version: snapshot.version });
-        restartReports.delete(uri);
-    }
+    const snapshot = savedSnapshot(document, location);
+    const prior = clangdDocuments.get(uri);
     if (!ready) {
         if (trigger === 'save' && prior) prior.pendingSave = true;
         return;
@@ -901,7 +955,7 @@ function forwardDocument(document, trigger) {
         const request = { wantDiagnostics: true, forceRebuild: true };
         if (sent.version !== check.version) {
             update(check.version, check.text, request);
-        } else if (cache.latest?.version !== check.version && cache.saved?.version !== check.version) {
+        } else if (!cache.hasReport(check.version)) {
             // Request the current revision without resending the edit.
             clangdClient.notify('textDocument/didChange', {
                 textDocument: { uri, version: check.version }, contentChanges: [], ...request
@@ -917,8 +971,8 @@ function forwardDocument(document, trigger) {
 function forwardDidClose(document) {
     const { uri } = document;
     restartReports.delete(uri);
-    if (!clangdDocuments.delete(uri)) return;
     clangdDiagnostics.delete(uri);
+    if (!clangdDocuments.delete(uri)) return;
     if (clangdClient?.isReady()) {
         clangdClient.notify('textDocument/didClose', { textDocument: { uri } });
     }
