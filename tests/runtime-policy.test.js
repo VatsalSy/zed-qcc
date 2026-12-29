@@ -1188,7 +1188,8 @@ reader.listen(async ({ id, method, params }) => {
     if (pushOnly) client.send({ method: 'workspace/didChangeConfiguration', params: {
         settings: { basilisk: configuration }
     } });
-    await client.receive(m => m.params?.message?.includes('clangd initialized (navigation)'));
+    const ready = fs.existsSync(clangd + '.cjs.hold') ? 'native folders ' : 'clangd initialized (navigation)';
+    await client.receive(m => m.params?.message?.includes(ready));
     function open(text, file = f.document) {
         fs.writeFileSync(file, text);
         const uri = f.uri(file);
@@ -1452,6 +1453,93 @@ async function openNewDocument(t, { existing = false } = {}) {
     const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === uri;
     const first = await client.receive(scoped);
     return { client, file, uri, text, scoped, first };
+}
+
+
+for (const [state, save, restored, failed] of [
+    ['missing file', true, false, false],
+    ['restored file', true, true, false],
+    ['failed lookup after save', true, false, true],
+    ['failed lookup without save', false, false, true]
+]) {
+    test(`pending opening hints follow the last save with a ${state}`, { timeout: 10000 }, async t => {
+        const { client, file, uri, text, scoped, first } = await openNewDocument(t, { existing: true });
+        const textDocument = { uri };
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+        const edit = (version, text) => client.send({ method: 'textDocument/didChange', params: {
+            textDocument: { uri, version }, contentChanges: [{ text }]
+        } });
+        const corrected = 'scalar field[];\n';
+        if (save) {
+            edit(2, corrected);
+            fs.writeFileSync(file, corrected);
+            client.send({ method: 'textDocument/didSave', params: { textDocument } });
+            // Confirm the save was received before removing its file.
+            client.send({ id: 10, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            await client.receive(m => m.id === 10 && !m.method);
+        }
+        fs.renameSync(file, file + '.away');
+        edit(save ? 3 : 2, corrected + 'scalar draft;\n');
+        const missing = await client.receive(m => scoped(m) && m !== first);
+        if (restored) fs.renameSync(file + '.away', file);
+        client.deferScoped(false);
+        const reply = m => client.send({ id: m.id, result: [{ diagnosticsOnSave: true, diagnosticsOnType: false }] });
+        if (failed) client.send({ id: missing.id, error: { code: -32603, message: 'settings unavailable' } });
+        else reply(missing);
+        reply(first);
+        await client.receive(published);
+        client.send({ id: 11, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+        await client.receive(m => m.id === 11 && !m.method);
+        const reports = client.received.filter(published).map(m => m.params.diagnostics);
+        if (save) assert.deepEqual(reports.flat(), []);
+        else assert.deepEqual(reports.at(-1), require('../lsp/diagnostics').quickValidate(text));
+    });
+}
+
+for (const [removed, failed] of [[false, false], [true, false], [true, true]]) {
+    const action = removed ? 'drops the v2 hint after file loss' : 'keeps the v2 hint after a dirty edit';
+    test(`a pending watched refresh ${action}${failed ? ' with a failed lookup' : ''}`, { timeout: 10000 }, async t => {
+        const { client, file, uri, scoped, first } = await openNewDocument(t, { existing: true });
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+        const reply = ({ id }) => client.send({ id, result: [{ diagnosticsOnSave: true, diagnosticsOnType: false }] });
+        const edit = (version, text) => client.send({ method: 'textDocument/didChange', params: {
+            textDocument: { uri, version }, contentChanges: [{ text }]
+        } });
+        const drain = async id => {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+            await client.receive(m => m.id === id && !m.method);
+        };
+        reply(first);
+        await client.receive(published);
+        const start = client.received.length;
+        client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 2 }] } });
+        const pending = await client.receive((m, i) => i >= start && scoped(m));
+        const second = 'scalar second;\n';
+        edit(2, second);
+        fs.writeFileSync(file, second);
+        client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+        await drain(10);
+        if (removed) fs.unlinkSync(file);
+        edit(3, 'scalar second[];\n');
+        await drain(11);
+        // A distinct lookup proves the server observed the gap before either reply.
+        if (removed) {
+            const missing = await client.receive((m, i) => i >= start && scoped(m) && m !== pending);
+            if (failed) client.send({ id: missing.id, error: { code: -32603, message: 'settings unavailable' } });
+            else reply(missing);
+        }
+        reply(pending);
+        await client.receive((m, i) => i >= start && published(m));
+        await drain(12);
+        client.send({ id: 13, method: 'shutdown', params: null });
+        await client.receive(m => m.id === 13 && !m.method);
+        const stopped = once(client.proc, 'exit');
+        client.send({ method: 'exit', params: null });
+        assert.deepEqual(await stopped, [0, null]);
+        const reports = client.received.slice(start).filter(published).map(m => m.params.diagnostics);
+        assert.deepEqual(reports.at(-1), removed ? [] : require('../lsp/diagnostics').quickValidate(second));
+        if (removed) assert.deepEqual(reports.flat(), []);
+    });
 }
 
 test('first save refreshes settings requested before the file existed', { timeout: 10000 }, async t => {
@@ -2937,6 +3025,78 @@ test('a watched project opt-out takes effect before global settings return', { t
     assert.equal(JSON.stringify(reply).includes('native_only'), false);
     assert.equal(client.received.some(m => m.params?.message === 'released on save'), false);
 });
+
+for (const version of [1, 2]) for (const [firstReply, onType] of [
+    [null, true], ['open', true], ['save', true], ['open', false], ['save', false]
+]) {
+    const title = onType ? `qcc keeps the v${version} warning after a file gap during initial clangd startup`
+        : `save-only checks never recompile revoked v${version} during initial startup`;
+    const order = firstReply ? ` (new file, ${firstReply} settings first)` : '';
+    test(title + order, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const qcc = savedCompiler(f);
+        const staging = fs.mkdtempSync(path.join(f.tmp, 'checks-'));
+        const gate = path.join(f.tmp, 'clangd.cjs.hold');
+        fs.writeFileSync(gate, '');
+        const configuration = { diagnosticsOnType: onType, diagnosticsOnSave: true, clangd: { mode: 'augment' } };
+        const { client, open } = await navigationClient(t, {
+            f, qcc, staging, configuration, deferScopedConfiguration: true
+        });
+        const textDocument = firstReply ? { uri: f.uri(f.document) } : open('int v1;\n');
+        if (firstReply) {
+            fs.unlinkSync(f.document);
+            client.send({ method: 'textDocument/didOpen', params: {
+                textDocument: { ...textDocument, languageId: 'c', version: 1, text: 'int v1;\n' }
+            } });
+        }
+        const scoped = (doc, prior) => client.receive(m => m !== prior && m.method === 'workspace/configuration' &&
+            m.params.items[0].scopeUri === doc.uri);
+        const initial = await scoped(textDocument);
+        const text = 'int v' + version + ';\n';
+        if (version === 2) {
+            client.send({ method: 'textDocument/didChange', params: {
+                textDocument: { ...textDocument, version }, contentChanges: [{ text }]
+            } });
+        }
+        if (firstReply) {
+            // Confirm the active revision while the file is still missing.
+            client.send({ id: 7, method: 'textDocument/documentSymbol', params: { textDocument } });
+            assert.equal((await client.receive(m => m.id === 7 && !m.method)).result[0].name, 'v' + version);
+        }
+        if (firstReply || version === 2) fs.writeFileSync(f.document, text);
+        client.send({ method: 'textDocument/didSave', params: { textDocument } });
+        const replies = [initial];
+        if (firstReply) replies.push(await scoped(textDocument, initial));
+        if (firstReply === 'save') replies.reverse();
+        // The peer's lookup follows the save. Its native open follows the missing file check.
+        const peer = open('int peer;\n', path.join(f.root, 'peer.c'));
+        client.send({ id: (await scoped(peer)).id, result: [{ enableDiagnostics: false }] });
+        fs.renameSync(f.document, f.document + '.away');
+        fs.unlinkSync(gate);
+        await client.receive(m => m.params?.message === 'native open ' + peer.uri);
+        assert.equal(client.received.some(m => m.params?.message === 'native open ' + textDocument.uri), false);
+        fs.renameSync(f.document + '.away', f.document);
+        client.deferScoped(false);
+        for (const [i, request] of replies.entries()) {
+            client.send({ id: request.id, result: [configuration] });
+            client.send({ id: 8 + i, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            await client.receive(m => m.id === 8 + i && !m.method);
+        }
+
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri;
+        await client.receive(m => published(m) && !fs.readdirSync(staging).length);
+        client.send({ id: 10, method: 'shutdown', params: null });
+        await client.receive(m => m.id === 10 && !m.method);
+        const stopped = once(client.proc, 'exit');
+        client.send({ method: 'exit', params: null });
+        assert.deepEqual(await stopped, [0, null]);
+        const checked = fs.existsSync(qcc + '.checked') ? fs.readFileSync(qcc + '.checked', 'utf8').trim().split('\n') : [];
+        const shown = client.received.filter(published).at(-1).params.diagnostics.filter(d => d.source === 'qcc');
+        assert.deepEqual(checked, onType ? [text.trim()] : []);
+        assert.deepEqual(shown.map(d => [d.severity, d.message]), onType ? [[2, text.trim()]] : []);
+    });
+}
 
 async function checkDelayedStartup(t, save) {
     if (process.platform === 'win32') return t.skip('POSIX fixture');
@@ -5370,5 +5530,66 @@ for (const scenario of ['matching v2', 'matching v2 then dirty v3', 'dirty v2 on
             staged: [saved.trim(), saved.trim(), ...(matches ? [disk.trim()] : [])],
             shown: [(matches ? disk : saved).trim()]
         });
+    });
+}
+
+for (const [gap, save] of [[false, true], [true, false], [true, true]]) {
+    const scenario = !gap ? 'a stable save' : save ? 'a save across a file gap' : 'an edit across a file gap';
+    test(`a pending lookup retains live qcc feedback for ${scenario}`, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const qcc = savedCompiler(f);
+        const staging = fs.mkdtempSync(path.join(f.tmp, 'checks-'));
+        const configuration = { diagnosticsOnType: true, diagnosticsOnSave: true };
+        const client = makeClient(t, { ...process.env, TMPDIR: staging, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+            BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: ''
+        }, { deferScopedConfiguration: true, configuration });
+        client.send({ id: 1, method: 'initialize', params: {
+            rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
+        } });
+        await client.receive(m => m.id === 1 && !m.method);
+        client.send({ method: 'initialized', params: {} });
+        const uri = f.uri(f.document);
+        const scoped = m => m.method === 'workspace/configuration' && m.params.items[0].scopeUri === uri;
+        const reply = m => client.send({ id: m.id, result: [configuration] });
+        const drain = async id => {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+            await client.receive(m => m.id === id && !m.method && !fs.readdirSync(staging).length);
+        };
+        client.send({ method: 'textDocument/didOpen', params: {
+            textDocument: { uri, version: 1, languageId: 'c', text: fs.readFileSync(f.document, 'utf8') }
+        } });
+        const first = await client.receive(scoped);
+        const text = 'scalar second;\n';
+        client.send({ method: 'textDocument/didChange', params: {
+            textDocument: { uri, version: 2 }, contentChanges: [{ text }]
+        } });
+        fs.writeFileSync(f.document, text);
+        if (save) client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+        await drain(10);
+        if (gap) {
+            // The first reply observes loss. Only the lookup after restoration can start a check.
+            fs.renameSync(f.document, f.document + '.away');
+            reply(first);
+            const missing = await client.receive(m => scoped(m) && m !== first);
+            fs.renameSync(f.document + '.away', f.document);
+            reply(missing);
+            reply(await client.receive(m => scoped(m) && m !== first && m !== missing));
+        } else reply(first);
+        await drain(11);
+        client.send({ id: 12, method: 'shutdown', params: null });
+        await client.receive(m => m.id === 12 && !m.method);
+        const stopped = once(client.proc, 'exit');
+        client.send({ method: 'exit', params: null });
+        assert.deepEqual(await stopped, [0, null]);
+        const reports = client.received.filter(m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri)
+            .map(m => m.params.diagnostics.map(d => [d.source, d.message]));
+        const staged = fs.readFileSync(qcc + '.checked', 'utf8').trim().split('\n');
+        t.diagnostic(JSON.stringify({ staged, reports }));
+        assert.ok(staged.includes(text.trim()));
+        assert.deepEqual(reports.at(-1), [
+            ['basilisk-lsp', "Field 'second' should be declared with [], e.g., 'scalar second[]'"],
+            ['qcc', text.trim()]
+        ]);
     });
 }

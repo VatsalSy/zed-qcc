@@ -90,6 +90,9 @@ let clangdConfigKey = null;
 const clangdDiagnostics = new Map();
 // Saved text belongs to the open document, independently of clangd's lifetime.
 const savedDocuments = new WeakMap();
+// A removed binding cannot supply compiler input. Its version can still
+// identify the most recent save for hints already waiting for settings.
+const savedVersions = new WeakMap();
 const localDiagnostics = new Map();
 const pendingDiagnostics = new Map();
 let nextValidation = 0;
@@ -433,6 +436,9 @@ async function validateTextDocument(document, trigger, refresh) {
     let version = document.version;
     let text = document.getText();
     let saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
+    // Capture this before the wait. The refresh may finish while this
+    // save is still waiting on its own settings response.
+    const savedDuringRefresh = trigger === 'save' && activeRefresh?.checks.has(document);
     const order = ++nextValidation;
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
     if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
@@ -461,9 +467,16 @@ async function validateTextDocument(document, trigger, refresh) {
         }
         saved = current;
     }
-    // A dirty edit keeps the same saved snapshot. Replacing or removing it
-    // retires the waiting save, even if the newer file also disappears.
-    if (trigger === 'save' && (!settings.diagnosticsOnSave || current !== saved)) return;
+    // A dirty edit alone leaves the saved hint eligible. A later save
+    // supersedes that hint even if its file disappears before the reply.
+    const superseded = savedVersions.get(document) !== version;
+    if (trigger === 'open' && !refresh && !current && superseded) return;
+    if (trigger === 'save') {
+        if (!settings.diagnosticsOnSave || superseded) return;
+        // A refresh selects its own live hints if the file disappears.
+        // A waiting save cannot override them after losing its binding.
+        if (current !== saved && (current || savedDuringRefresh)) return;
+    }
     if (scope.failed) {
         // A failed response cannot choose the edit policy or start a check.
         // A retry for the same saved input may still have a result in flight.
@@ -493,15 +506,14 @@ async function validateTextDocument(document, trigger, refresh) {
         publishDiagnostics(uri, settings, false);
         return;
     }
-    if (trigger === 'change' && (!settings.diagnosticsOnType || version !== document.version)) return;
-    // A refresh can revisit a dirty editor buffer. Keep local syntax hints
-    // live, but only send saved text to qcc when on-type checks are off.
-    const live = settings.diagnosticsOnType && trigger !== 'save';
-    // An open or edit can already have checked this revision while the
-    // refresh was probing qcc. A new settings generation clears this map.
-    if (trigger === 'open' && live && pending?.live && pending.version === version &&
-        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
+    if (trigger === 'change' && !settings.diagnosticsOnType) return;
     const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
+    // A first save can receive settings before the open or edit. If its
+    // binding was lost, only on-type mode can check the current editor text.
+    const live = settings.diagnosticsOnType && (trigger !== 'save' || savedText === null);
+    if (live && version !== document.version) return;
+    if (live && trigger !== 'change' && pending?.live && pending.version === version &&
+        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
     const compilerText = live ? text : savedText;
     // Record the input of this check. A later save, or loss of the path,
     // must not hide the completed result while its replacement is pending.
@@ -1073,6 +1085,7 @@ function dedupeDiagnostics(diagnostics) {
 function rememberSaved(document) {
     const { uri, version } = document;
     const location = toolPolicy.savedLocation(uri);
+    savedVersions.set(document, version);
     savedDocuments.set(document, { version, location, text: location ? document.getText() : null });
 }
 
@@ -1095,6 +1108,7 @@ function refreshSavedSnapshot(document) {
     if (!sameFile(saved.location, location) || saved.text === null) return;
     const text = document.getText();
     if (text === saved.text || !toolPolicy.matchesDisk(location, text)) return;
+    savedVersions.set(document, version);
     savedDocuments.set(document, { version, location, text });
     diagnosticsFor(document).refresh(version);
     const sent = clangdDocuments.get(uri);
