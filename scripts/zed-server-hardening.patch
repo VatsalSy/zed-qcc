@@ -697,7 +697,7 @@ index 8d9b380..5e9e500 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..e652063 100644
+index 86541d9..cdead82 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -723,8 +723,8 @@ index 86541d9..e652063 100644
 -let workspaceFolders = null;
 +let workspaceFolders = [];
 +let workspaceGeneration = 0;
-+// Only documents awaiting a refresh can receive a disk reload in flight.
-+let awaitingRefresh = new WeakSet();
++// A refresh can still be starting native tools after local checks finish.
++let activeRefresh;
 +let clangdRequest = 0;
 +const completionContexts = new Map();
 +let nextCompletionId = 0;
@@ -799,7 +799,7 @@ index 86541d9..e652063 100644
          }
      };
      if (hasWorkspaceFolderCapability) {
-@@ -164,121 +183,188 @@ connection.onInitialize((params) => {
+@@ -164,121 +183,212 @@ connection.onInitialize((params) => {
   * Server initialized
   */
  connection.onInitialized(async () => {
@@ -807,8 +807,7 @@ index 86541d9..e652063 100644
 +        connection.workspace.onDidChangeWorkspaceFolders(event => {
 +            const removed = new Set(event.removed.map(folderKey));
 +            workspaceFolders = workspaceFolders.filter(folder => !removed.has(folderKey(folder))).concat(event.added);
-+            const generation = invalidateSettings();
-+            void refreshWorkspace(generation).catch(error => {
++            void runRefresh(refreshWorkspace).catch(error => {
 +                connection.console.error(`Failed to refresh language tools: ${error.message}`);
 +            });
 +        });
@@ -830,29 +829,12 @@ index 86541d9..e652063 100644
 -            void connection.window.showErrorMessage(message);
 -        }
 -    }
-+    await refreshTools(invalidateSettings(false), true, false);
++    await refreshTools(invalidateSettings(), true, false);
  });
 -/**
 - * Configuration change handler
 - */
-+
-+function invalidateSettings(revalidate = true) {
-+    // Observe changes even if qcc is the only tool and no edit follows.
-+    const open = documents.all();
-+    awaitingRefresh = new WeakSet(revalidate ? open : []);
-+    for (const doc of open) refreshSavedSnapshot(doc);
-+    documentSettings.clear();
-+    projectAccess.clear();
-+    pendingDiagnostics.clear();
-+    completionContexts.clear();
-+    const generation = ++workspaceGeneration;
-+    globalSettingsReady = refreshGlobalSettings(generation);
-+    return generation;
-+}
-+
-+// A client without workspace/configuration pushes settings instead. File and
-+// folder notifications refresh paths, but do not replace those preferences.
- connection.onDidChangeConfiguration(async (change) => {
+-connection.onDidChangeConfiguration(async (change) => {
 -    if (hasConfigurationCapability) {
 -        documentSettings.clear();
 -        await refreshGlobalSettings();
@@ -862,18 +844,55 @@ index 86541d9..e652063 100644
 -        const base = applyProjectConfig(diagnostics_1.defaultSettings, rootPath);
 -        const merged = mergeSettings(base, (change.settings?.basilisk || {}));
 -        globalSettings = resolveQccIncludePaths(merged, rootPath);
--    }
++
++function invalidateSettings() {
++    // Observe changes even if qcc is the only tool and no edit follows.
++    for (const doc of documents.all()) refreshSavedSnapshot(doc);
++    documentSettings.clear();
++    projectAccess.clear();
++    pendingDiagnostics.clear();
++    completionContexts.clear();
++    const generation = ++workspaceGeneration;
++    globalSettingsReady = refreshGlobalSettings(generation);
++    return generation;
++}
++
++// The native refresh and each local check finish independently. A newer
++// generation owns a separate set, so older completions cannot clear it.
++async function runRefresh(run) {
++    const state = { starting: true, checks: new WeakMap() };
++    activeRefresh = state;
++    for (const doc of documents.all()) state.checks.set(doc, { selecting: true });
++    try {
++        await run(invalidateSettings());
++    } finally {
++        state.starting = false;
+     }
 -    await refreshBasiliskDocumentation(globalSettings);
 -    const qccAvailable = await checkQccAndLog(globalSettings);
--    try {
++}
++
++async function revalidateDocument(document) {
++    const { checks } = activeRefresh;
++    const check = { selecting: true };
++    checks.set(document, check);
+     try {
 -        await ensureClangd(globalSettings, qccAvailable);
--    }
++        await validateTextDocument(document, 'open', check);
++    } finally {
++        if (checks.get(document) === check) checks.delete(document);
+     }
 -    catch (error) {
 -        if (!qccAvailable) {
 -            const message = `clangd error: ${error.message}`;
 -            connection.console.error(message);
 -            void connection.window.showErrorMessage(message);
 -        }
++}
++
++// A client without workspace/configuration pushes settings instead. File and
++// folder notifications refresh paths, but do not replace those preferences.
++connection.onDidChangeConfiguration(async (change) => {
 +    if (!hasConfigurationCapability) {
 +        clientSettings = change.settings?.basilisk ?? {};
      }
@@ -881,12 +900,12 @@ index 86541d9..e652063 100644
 -    documents.all().forEach((document) => {
 -        void validateTextDocument(document, 'open');
 -    });
-+    await refreshTools(invalidateSettings(), true);
++    await runRefresh(generation => refreshTools(generation, true));
  });
  connection.onDidChangeWatchedFiles(async () => {
 -    documentSettings.clear();
 -    await refreshGlobalSettings();
-+    await refreshTools(invalidateSettings(), false);
++    await runRefresh(generation => refreshTools(generation, false));
 +});
 +
 +async function refreshTools(generation, reloadDocs, revalidate = true) {
@@ -899,7 +918,7 @@ index 86541d9..e652063 100644
 +    // The prior generation's checks were cancelled. Start their replacements
 +    // even if a new clangd never answers its initialise request.
 +    if (revalidate) {
-+        for (const document of documents.all()) void validateTextDocument(document, 'open');
++        for (const document of documents.all()) void revalidateDocument(document);
 +    }
      try {
          await ensureClangd(globalSettings, qccAvailable);
@@ -1045,12 +1064,15 @@ index 86541d9..e652063 100644
 +documents.onDidOpen(({ document }) => rememberSaved(document));
 +documents.onDidChangeContent(({ document }) => {
 +    const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
-+    // A reload may arrive after the watcher, before settings or the qcc
-+    // probe return. Capture a matching revision before a later dirty edit.
-+    if (awaitingRefresh.has(document)) refreshSavedSnapshot(document);
++    const check = activeRefresh?.checks.get(document);
++    const reloaded = trigger === 'change' && (activeRefresh?.starting || check) &&
++        refreshSavedSnapshot(document);
 +    symbolIndex.indexDocument(document);
 +    forwardDocument(document, trigger);
-+    void validateTextDocument(document, trigger);
++    // A check waiting for preferences will pick up the new saved revision.
++    // Replace a check that already selected its input, even during startup.
++    if (reloaded && !check?.selecting) void revalidateDocument(document);
++    else void validateTextDocument(document, trigger);
  });
  /**
   * Document closed
@@ -1070,7 +1092,7 @@ index 86541d9..e652063 100644
      connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
      forwardDidClose(event.document);
  });
-@@ -286,25 +372,141 @@ documents.onDidClose(event => {
+@@ -286,25 +396,143 @@ documents.onDidClose(event => {
   * Document saved - run full diagnostics
   */
  documents.onDidSave(async (event) => {
@@ -1105,11 +1127,11 @@ index 86541d9..e652063 100644
 +    if (generation !== workspaceGeneration) return;
 +    await globalSettingsReady;
 +    if (generation !== workspaceGeneration) return;
-+    for (const doc of documents.all()) void validateTextDocument(doc, 'open');
++    for (const doc of documents.all()) void revalidateDocument(doc);
 +    const available = await checkQccAndLog(globalSettings);
 +    if (generation === workspaceGeneration) await ensureClangd(globalSettings, available);
 +}
-+async function validateTextDocument(document, trigger) {
++async function validateTextDocument(document, trigger, refresh) {
 +    const generation = workspaceGeneration;
 +    const { uri } = document;
 +    // Keep the exact input for an explicit save. A refresh can also receive
@@ -1121,16 +1143,16 @@ index 86541d9..e652063 100644
 +    const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
 +    if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
 +    const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
-+    const refreshing = trigger === 'open' && stillOpen() && awaitingRefresh.delete(document);
++    if (refresh) refresh.selecting = false;
 +    const pending = pendingDiagnostics.get(uri);
 +    if (!settings || !stillOpen() || !currentSettings(uri, request) ||
 +        (pending?.order ?? 0) > order) return;
 +    const scope = documentSettings.get(uri);
 +    const checkedLocation = scope.location;
-+    if (refreshing) {
-+        // A path lookup has already invalidated any lost saved text. Reading
-+        // the entry here must not close a restored native document.
-+        const current = savedDocuments.get(document);
++    // A lookup may have revoked or superseded our original snapshot.
++    // This read must not close a restored native document.
++    const current = savedDocuments.get(document);
++    if (refresh) {
 +        if (!scope.failed) {
 +            // An on-type edit already schedules a check for its own revision.
 +            if (settings.diagnosticsOnType && version !== document.version) return;
@@ -1145,7 +1167,9 @@ index 86541d9..e652063 100644
 +        }
 +        saved = current;
 +    }
-+    if (trigger === 'save' && !settings.diagnosticsOnSave) return;
++    // A dirty edit keeps the same saved snapshot. Replacing or removing it
++    // retires the waiting save, even if the newer file also disappears.
++    if (trigger === 'save' && (!settings.diagnosticsOnSave || current !== saved)) return;
 +    if (scope.failed) {
 +        // A failed response cannot choose the edit policy or start a check.
 +        // A retry for the same saved input may still have a result in flight.
@@ -1188,7 +1212,7 @@ index 86541d9..e652063 100644
 +    // refresh was probing qcc. A new settings generation clears this map.
 +    if (trigger === 'open' && live && pending?.live && pending.version === version &&
 +        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
-+    const savedText = sameFile(saved?.location, checkedLocation) ? saved.text : null;
++    const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
 +    const compilerText = live ? text : savedText;
 +    // Record the input of this check. A later save, or loss of the path,
 +    // must not hide the completed result while its replacement is pending.
@@ -1225,7 +1249,7 @@ index 86541d9..e652063 100644
  }
  function mergeStringArrays(primary, secondary) {
      if (!secondary || secondary.length === 0) {
-@@ -321,51 +523,89 @@ function mergeStringArrays(primary, secondary) {
+@@ -321,51 +549,89 @@ function mergeStringArrays(primary, secondary) {
      }
      return merged;
  }
@@ -1351,7 +1375,7 @@ index 86541d9..e652063 100644
  }
  function resolveQccIncludePaths(settings, baseDir) {
      const includePaths = settings.qcc?.includePaths ?? [];
-@@ -381,45 +621,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+@@ -381,45 +647,25 @@ function resolveQccIncludePaths(settings, baseDir) {
          }
      };
  }
@@ -1413,7 +1437,7 @@ index 86541d9..e652063 100644
      try {
          await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
      }
-@@ -428,29 +648,21 @@ async function refreshBasiliskDocumentation(settings) {
+@@ -428,29 +674,21 @@ async function refreshBasiliskDocumentation(settings) {
          connection.console.warn(message);
      }
  }
@@ -1455,7 +1479,7 @@ index 86541d9..e652063 100644
      const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
      const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
      if (!settings.enableDiagnostics) {
-@@ -458,7 +670,7 @@ async function checkQccAndLog(settings) {
+@@ -458,7 +696,7 @@ async function checkQccAndLog(settings) {
      }
      if (!qccAvailable) {
          connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
@@ -1464,7 +1488,7 @@ index 86541d9..e652063 100644
      }
      else {
          const label = resolvedQccPath || settings.qccPath;
-@@ -467,25 +679,70 @@ async function checkQccAndLog(settings) {
+@@ -467,25 +705,70 @@ async function checkQccAndLog(settings) {
      return qccAvailable;
  }
  function getWorkspaceRootPath() {
@@ -1550,7 +1574,7 @@ index 86541d9..e652063 100644
      if (!shouldEnable) {
          await stopClangd();
          return;
-@@ -493,125 +750,273 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -493,125 +776,273 @@ async function ensureClangd(settings, qccAvailable) {
      if (!initializeParams) {
          return;
      }
@@ -1907,7 +1931,7 @@ index 86541d9..e652063 100644
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
      connection.sendDiagnostics({ uri, diagnostics: limited });
-@@ -637,50 +1042,160 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +1068,161 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1952,6 +1976,7 @@ index 86541d9..e652063 100644
 +    diagnosticsFor(document).refresh(version);
 +    const sent = clangdDocuments.get(uri);
 +    if (sent) sent.pendingSave = true;
++    return true;
 +}
 +
 +function savedSnapshot(document, location) {
@@ -2105,7 +2130,7 @@ index 86541d9..e652063 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +1229,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +1256,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -2151,7 +2176,7 @@ index 86541d9..e652063 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +1253,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +1280,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -2160,7 +2185,7 @@ index 86541d9..e652063 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +1340,74 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1367,74 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -2251,7 +2276,7 @@ index 86541d9..e652063 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1432,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1459,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -2283,7 +2308,7 @@ index 86541d9..e652063 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1454,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1481,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -2314,7 +2339,7 @@ index 86541d9..e652063 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1477,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1504,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -2346,7 +2371,7 @@ index 86541d9..e652063 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1495,38 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1522,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -2412,7 +2437,7 @@ index 86541d9..e652063 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1593,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1620,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');

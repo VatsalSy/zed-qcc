@@ -1045,6 +1045,7 @@ echo "$input:1:1: warning: compiled" >&2
 async function navigationClient(t, {
     holdReferences = false, deferScopedConfiguration = false, immediateHover = false, unversioned = false,
     workspaceSymbols, lateSaved = false, traceOpens = false, gatedReports, omitOpenVersion = false,
+    staging = process.env.TMPDIR,
     holdOpenReports = false, qcc = '', f = fixture(t), configuration, pushOnly = false, roots = [f.root]
 } = {}) {
     const clangd = path.join(f.tmp, 'clangd');
@@ -1174,7 +1175,7 @@ reader.listen(async ({ id, method, params }) => {
 });
 `);
     const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: roots.join(path.delimiter),
-        BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd }, { deferScopedConfiguration, configuration });
+        TMPDIR: staging, BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: clangd }, { deferScopedConfiguration, configuration });
     const folders = roots.map(root => ({ name: path.basename(root), uri: f.uri(root) }));
     client.send({ id: 1, method: 'initialize', params: {
         rootUri: folders[0].uri, workspaceFolders: folders,
@@ -3408,13 +3409,15 @@ for (const [restart, reload] of [[false, false], [false, true], [true, false], [
         { timeout: 10000 }, t => check(t, true));
 }
 
-async function checkSiblingRestart(t, { refreshDuringStart, saveDuringStart, switchTriggers, revealSaved } = {}) {
+async function checkSiblingRestart(t, {
+    refreshDuringStart, saveDuringStart, switchTriggers, revealSaved, editDuringStart
+} = {}) {
     if (process.platform === 'win32') return t.skip('POSIX fixture');
     const f = fixture(t);
     const configuration = { diagnosticsOnSave: true, diagnosticsOnType: false };
     if (revealSaved) configuration.clangd = { diagnosticsMode: 'none' };
-    const { client, open } = await navigationClient(t, {
-        f, roots: [f.root, f.sibling], immediateHover: true, configuration
+    const { client, open, edits } = await navigationClient(t, {
+        f, roots: [f.root, f.sibling], immediateHover: true, configuration, traceOpens: Boolean(editDuringStart)
     });
     // The fixture's type warning is filtered only on the saved event line.
     const textDocument = open('event init (t = 0) { }\n');
@@ -3426,16 +3429,19 @@ async function checkSiblingRestart(t, { refreshDuringStart, saveDuringStart, swi
     };
     const initial = await client.receive(m => revealSaved
         ? m.params?.message === 'native diagnostics sent' : published(m) && messages(m).includes('ordinary warning'));
-    if (revealSaved) await drain(9);
+    if (revealSaved || editDuringStart) await drain(9);
     const text = 'int plain;\n';
-    client.send({ method: 'textDocument/didChange', params: {
+    const edit = () => client.send({ method: 'textDocument/didChange', params: {
         textDocument: { ...textDocument, version: 2 }, contentChanges: [{ text }]
     } });
-    await client.receive(m => m.params?.message === 'navigation edit');
+    if (!editDuringStart) {
+        edit();
+        await client.receive(m => m.params?.message === 'navigation edit');
+    }
     const config = path.join(f.sibling, '.comphy-basilisk');
     fs.writeFileSync(config, JSON.stringify({ clangd: { enabled: false } }));
     const gate = path.join(f.tmp, 'clangd.cjs.hold');
-    const hold = refreshDuringStart || saveDuringStart;
+    const hold = refreshDuringStart || saveDuringStart || editDuringStart;
     if (hold) fs.writeFileSync(gate, '');
     const save = () => {
         fs.writeFileSync(f.document, text);
@@ -3454,7 +3460,18 @@ async function checkSiblingRestart(t, { refreshDuringStart, saveDuringStart, swi
     if (hold) {
         await client.receive((m, i) => i >= offset && m.params?.message?.startsWith('native folders '));
         const second = client.received.length;
-        if (saveDuringStart) {
+        if (editDuringStart) {
+            // Let the refresh finish local validation of v1 before the editor receives v2.
+            const scoped = await client.receive((m, i) => i >= offset && m.method === 'workspace/configuration' &&
+                m.params.items[0].scopeUri === textDocument.uri);
+            const local = await client.receive((m, i) => i > client.received.indexOf(scoped) && published(m));
+            assert.deepEqual(messages(local), ['ordinary warning']);
+            fs.writeFileSync(f.document, editDuringStart === 'reload' ? text : 'int plaiN;\n');
+            edit();
+            client.send({ id: 11, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            assert.deepEqual((await client.receive(m => m.id === 11 && !m.method)).result.data, []);
+            assert.deepEqual(edits().map(e => e.params.textDocument.version), [1]);
+        } else if (saveDuringStart) {
             save();
             // A refresh can already have cached the scoped preference. Wait
             // for the save's local publication, independently of the lookup.
@@ -3474,6 +3491,16 @@ async function checkSiblingRestart(t, { refreshDuringStart, saveDuringStart, swi
     await drain(10);
     const saveOnly = client.received.slice(revealSaved ? offset : client.received.indexOf(initial)).filter(published);
     const edited = ['unknown type name event', 'ordinary warning'];
+    if (editDuringStart) {
+        if (editDuringStart === 'reload') {
+            const first = edits().slice(1).find(e => e.method === 'textDocument/didOpen');
+            assert.deepEqual(first?.params.textDocument, { ...textDocument, languageId: 'c', version: 2, text });
+            assert.deepEqual(messages(saveOnly.at(-1)), edited);
+        } else {
+            for (const report of saveOnly) assert.deepEqual(messages(report), ['ordinary warning']);
+        }
+        return;
+    }
     if (saveDuringStart) {
         const first = saveOnly.findIndex(m => messages(m).includes(edited[0]));
         assert.ok(first > 0 && client.received.indexOf(saveOnly[first]) >= released);
@@ -3505,20 +3532,27 @@ async function checkSiblingRestart(t, { refreshDuringStart, saveDuringStart, swi
     for (const report of saveOnly) assert.deepEqual(messages(report), ['ordinary warning']);
 }
 
-for (const [order, during, draft, failed] of [
+for (const [order, during, draft, failed, saveSecond] of [
     ['before draft v3', false, true],
     ['while v2 arrives', true, false],
     ['while v2 and draft v3 arrive', true, true],
-    ['with a failed lookup after v2 and draft v3', true, true, true]
-]) for (const matches of [true, false]) {
-    const expected = matches ? 'reloaded v2' : 'saved v1 when v2 is dirty';
+    ['with a failed lookup after v2 and draft v3', true, true, true],
+    ['while v2 is saved before v3 arrives', true, true, false, true]
+]) for (const state of saveSecond ? ['reload', 'dirty', 'replacement'] : ['reload', 'dirty']) {
+    const matches = state !== 'dirty';
+    const replaced = state === 'replacement';
+    const expected = replaced ? 'only the v4 save after replacement'
+        : saveSecond ? (matches ? 'reloaded v3' : 'saved v2 when v3 is dirty')
+        : (matches ? 'reloaded v2' : 'saved v1 when v2 is dirty');
     test(`a save-only refresh ${order} uses ${expected}`, { timeout: 10000 }, async t => {
         if (process.platform === 'win32') return t.skip('POSIX fixture');
         const f = fixture(t);
         const qcc = savedCompiler(f, 'error');
         const configuration = { diagnosticsOnSave: true, diagnosticsOnType: false };
-        const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
-            BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: '' }, { configuration });
+        const env = { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+            BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: '' };
+        if (replaced) env.TMPDIR = fs.mkdtempSync(path.join(f.tmp, 'checks-'));
+        const client = makeClient(t, env, { configuration });
         client.send({ id: 1, method: 'initialize', params: {
             rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
         } });
@@ -3533,40 +3567,80 @@ for (const [order, during, draft, failed] of [
             textDocument: { uri, version: 1, languageId: 'c', text: initial }
         } });
         await client.receive(published);
-        const edit = async (version, text) => {
+        // Local token requests drain edits and saves without resolving scoped settings.
+        const tokenLine = async id => {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+            return (await client.receive(m => m.id === id && !m.method)).result.data[0];
+        };
+        const edit = (version, text) => {
             client.send({ method: 'textDocument/didChange', params: {
                 textDocument: { uri, version }, contentChanges: [{ text }]
             } });
-            // A local token request proves which revision is live without resolving settings.
-            client.send({ id: version, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
-            return (await client.receive(m => m.id === version && !m.method)).result.data[0];
+            return tokenLine(version);
         };
-        const disk = matches ? second : initial;
-        fs.writeFileSync(f.document, disk);
+        const third = 'int latest;\n';
+        const disk = saveSecond ? (matches ? third : second) : (matches ? second : initial);
+        if (!saveSecond) fs.writeFileSync(f.document, disk);
         if (!during) assert.equal(await edit(2, second), 0);
         client.deferScoped(true);
         const start = client.received.length;
         client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 2 }] } });
-        const pending = await client.receive((m, i) => i >= start && m.method === 'workspace/configuration' &&
-            m.params.items[0].scopeUri === uri);
+        const scoped = (m, i) => i >= start && m.method === 'workspace/configuration' && m.params.items[0].scopeUri === uri;
+        const pending = await client.receive(scoped);
+        const fourth = 'scalar recovered[];\n';
+        let missing;
         try {
             if (during) assert.equal(await edit(2, second), 0);
-            if (draft) assert.equal(await edit(3, 'int dirty;\nscalar draft[];\n'), 1);
+            if (saveSecond) {
+                fs.writeFileSync(f.document, second);
+                client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+                assert.equal(await tokenLine(5), 0);
+                if (matches) fs.writeFileSync(f.document, third);
+                assert.equal(await edit(3, third), undefined);
+                if (replaced) {
+                    fs.unlinkSync(f.document);
+                    assert.equal(await edit(4, fourth), 0);
+                    // The new scope proves the server saw the gap before either reply.
+                    missing = await client.receive((m, i) => scoped(m, i) && m.id !== pending.id);
+                    fs.writeFileSync(f.document, 'int replacement;\n');
+                }
+            } else if (draft) assert.equal(await edit(3, 'int dirty;\nscalar draft[];\n'), 1);
             assert.deepEqual(checked(), [initial.trim()]);
         } finally {
             client.deferScoped(false);
             if (failed) client.send({ id: pending.id, error: { code: -32603, message: 'lookup failed' } });
             else client.send({ id: pending.id, result: [configuration] });
+            if (missing) client.send({ id: missing.id, result: [configuration] });
         }
-        const released = client.received.length;
-        const report = await client.receive((m, i) => i >= released && published(m));
-        client.send({ id: 4, method: 'shutdown', params: null });
-        await client.receive(m => m.id === 4 && !m.method);
+        let reportStart = client.received.length;
+        if (replaced) {
+            await client.receive((m, i) => i >= reportStart && scoped(m, i));
+            // Drain the restored scope and its compiler work before saving v4.
+            await tokenLine(6);
+            await client.receive(m => m.id === 6 && !m.method && !fs.readdirSync(env.TMPDIR).length);
+            await tokenLine(7);
+            fs.writeFileSync(f.document, fourth);
+            reportStart = client.received.length;
+            client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+        }
+        await client.receive((m, i) => i >= reportStart && published(m) && (!replaced ||
+            m.params.diagnostics.some(d => d.source === 'qcc' && d.message === fourth.trim())));
+        client.send({ id: 9, method: 'shutdown', params: null });
+        await client.receive(m => m.id === 9 && !m.method);
         const stopped = once(client.proc, 'exit');
         client.send({ method: 'exit', params: null });
         assert.deepEqual(await stopped, [0, null]);
+        const report = client.received.slice(reportStart).filter(published).at(-1);
         const shown = report.params.diagnostics.filter(d => d.source === 'qcc').map(d => [d.severity, d.message]);
-        const actual = { staged: checked().slice(1), shown };
+        const staged = checked().slice(1);
+        if (replaced) {
+            const stale = client.received.slice(start).filter(published).flatMap(m =>
+                m.params.diagnostics.map(d => d.message).filter(s => s.includes('second')));
+            assert.deepEqual({ staged, stale, shown }, { staged: [fourth.trim()], stale: [], shown: [[1, fourth.trim()]] });
+            return;
+        }
+        // While settings are held, only the latest confirmed revision is eligible.
+        const actual = { staged: saveSecond ? [...new Set(staged)] : staged, shown };
         const wanted = failed ? { staged: [], shown: [] } : { staged: [disk.trim()], shown: [[1, disk.trim()]] };
         if (failed || !draft) {
             actual.quick = report.params.diagnostics.filter(d => d.source === 'basilisk-lsp').map(d => d.message);
@@ -3611,6 +3685,62 @@ for (const state of ['clean', 'dirty', 'mismatched']) {
         const checked = fs.existsSync(qcc + '.checked') ? fs.readFileSync(qcc + '.checked', 'utf8') : '';
         assert.deepEqual({ checked, warnings: messages(refreshed, 'qcc') },
             state === 'clean' ? { checked: text, warnings: [text.trim()] } : { checked: '', warnings: [] });
+    });
+}
+
+for (const [matches, dirty] of [[true, false], [true, true], [false, true]]) {
+    const input = matches ? 'a matching reload' : 'a mismatched edit';
+    test(`save-only qcc sees ${input}${dirty ? ' then dirty v3' : ''} late in clangd startup`, { timeout: 12000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const qcc = savedCompiler(f);
+        const staging = fs.mkdtempSync(path.join(f.tmp, 'checks-'));
+        const configuration = { diagnosticsOnSave: true, diagnosticsOnType: false, clangd: { mode: 'augment' } };
+        const { client, open } = await navigationClient(t, {
+            f, qcc, staging, configuration, roots: [f.root, f.sibling], immediateHover: true
+        });
+        const initial = 'int original;', reload = 'int reloaded;';
+        const textDocument = open(initial + '\n');
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === textDocument.uri;
+        const warning = m => published(m) && m.params.diagnostics.find(d => d.source === 'qcc')?.message;
+        const staged = () => fs.readFileSync(qcc + '.checked', 'utf8').trim().split('\n');
+        await client.receive(m => warning(m) === initial && m.params.diagnostics.some(d => d.source === 'clangd'));
+        const gate = path.join(f.tmp, 'clangd.cjs.hold');
+        const config = path.join(f.sibling, '.comphy-basilisk');
+        const start = client.received.length;
+        try {
+            fs.writeFileSync(gate, '');
+            fs.writeFileSync(config, JSON.stringify({ clangd: { enabled: false } }));
+            client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri: f.uri(config), type: 1 }] } });
+            await client.receive((m, i) => i >= start && m.params?.message?.startsWith('native folders '));
+            await client.receive((m, i) => i >= start && warning(m) === initial);
+            assert.deepEqual(staged(), [initial, initial]);
+            // Local symbols confirm each edit while the replacement process is still blocked.
+            const edit = async (version, name) => {
+                client.send({ method: 'textDocument/didChange', params: {
+                    textDocument: { ...textDocument, version }, contentChanges: [{ text: 'int ' + name + ';\n' }]
+                } });
+                client.send({ id: version, method: 'textDocument/documentSymbol', params: { textDocument } });
+                assert.equal((await client.receive(m => m.id === version && !m.method)).result[0].name, name);
+            };
+            fs.writeFileSync(f.document, matches ? reload + '\n' : 'int reloadeD;\n');
+            await edit(2, 'reloaded');
+            if (dirty) await edit(3, 'draft');
+        } finally {
+            fs.rmSync(gate, { force: true });
+        }
+        await client.receive((m, i) => i >= start && m.params?.message === 'native diagnostics sent');
+        client.send({ id: 10, method: 'textDocument/hover', params: { textDocument, position: { line: 0, character: 5 } } });
+        assert.match(JSON.stringify((await client.receive(m => m.id === 10 && !m.method)).result), /native_only/);
+        // The native reply can precede qcc. Drain staged checks and their publications.
+        if (matches) await client.receive(m => warning(m) === reload);
+        for (const id of [11, 12]) {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument } });
+            await client.receive(m => m.id === id && !m.method && !fs.readdirSync(staging).length);
+        }
+        const shown = warning(client.received.filter(published).at(-1));
+        const checks = [...new Set(staged().slice(2))];
+        assert.deepEqual({ checks, shown }, matches ? { checks: [reload], shown: reload } : { checks: [], shown: initial });
     });
 }
 
@@ -3669,6 +3799,10 @@ test('a second refresh during clangd restart preserves saved warnings', { timeou
     t => checkSiblingRestart(t, { refreshDuringStart: true }));
 test('a save during clangd restart keeps the previous warning until its replacement', { timeout: 10000 },
     t => checkSiblingRestart(t, { saveDuringStart: true }));
+test('a disk reload while clangd initialises displays the new saved warning', { timeout: 10000 },
+    t => checkSiblingRestart(t, { editDuringStart: 'reload' }));
+test('an unsaved edit while clangd initialises retains the previous warning', { timeout: 10000 },
+    t => checkSiblingRestart(t, { editDuringStart: 'dirty' }));
 test('switching back to save-only after a restart restores the saved warning', { timeout: 10000 },
     t => checkSiblingRestart(t, { switchTriggers: true }));
 
@@ -5177,5 +5311,64 @@ for (const event of ['didOpen', 'didChange']) {
         refresh();
         await drain(next, 11);
         assert.deepEqual({ first, additional: checked() - first }, { first: 1, additional: 1 });
+    });
+}
+
+for (const scenario of ['matching v2', 'matching v2 then dirty v3', 'dirty v2 only']) {
+    test(`save-only qcc selects the last disk match when a running refresh sees ${scenario}`, { timeout: 10000 }, async t => {
+        if (process.platform === 'win32') return t.skip('POSIX fixture');
+        const f = fixture(t);
+        const qcc = savedCompiler(f);
+        const staging = fs.mkdtempSync(path.join(f.tmp, 'checks-'));
+        const client = makeClient(t, { ...process.env, TMPDIR: staging, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+            BASILISK_QCC_PATH: qcc, BASILISK_CLANGD_PATH: ''
+        }, { configuration: { diagnosticsOnSave: true, diagnosticsOnType: false } });
+        client.send({ id: 1, method: 'initialize', params: {
+            rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
+        } });
+        await client.receive(m => m.id === 1 && !m.method);
+        client.send({ method: 'initialized', params: {} });
+        const uri = f.uri(f.document);
+        const saved = 'scalar saved;\n';
+        const disk = 'int external_v2;\n';
+        fs.writeFileSync(f.document, saved);
+        fs.writeFileSync(qcc + '.pass', '');
+        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+        const warnings = m => m.params.diagnostics.filter(d => d.source === 'qcc').map(d => d.message);
+        client.send({ method: 'textDocument/didOpen', params: {
+            textDocument: { uri, version: 1, languageId: 'c', text: saved }
+        } });
+        await client.receive(m => published(m) && warnings(m).includes(saved.trim()));
+        fs.unlinkSync(qcc + '.pass');
+        client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 2 }] } });
+        const { release } = await waitForHeldCheck(qcc, saved);
+        const edit = async (version, name) => {
+            client.send({ method: 'textDocument/didChange', params: {
+                textDocument: { uri, version }, contentChanges: [{ text: 'int ' + name + ';\n' }]
+            } });
+            const id = 10 + version;
+            client.send({ id, method: 'textDocument/documentSymbol', params: { textDocument: { uri } } });
+            assert.equal((await client.receive(m => m.id === id && !m.method)).result[0].name, name);
+        };
+        const matches = scenario !== 'dirty v2 only';
+        try {
+            // The refresh has already staged v1. The reload sends no didSave.
+            fs.writeFileSync(f.document, disk);
+            await edit(2, matches ? 'external_v2' : 'dirty_v2');
+            if (scenario === 'matching v2 then dirty v3') await edit(3, 'dirty_v3');
+        } finally {
+            await release();
+        }
+        // Drain scheduled checks and then any publication from their completion.
+        for (const id of [20, 21]) {
+            client.send({ id, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+            await client.receive(m => m.id === id && !m.method && !fs.readdirSync(staging).length);
+        }
+        const staged = fs.readFileSync(qcc + '.checked', 'utf8').trim().split('\n');
+        const shown = warnings(client.received.filter(published).at(-1));
+        assert.deepEqual({ staged, shown }, {
+            staged: [saved.trim(), saved.trim(), ...(matches ? [disk.trim()] : [])],
+            shown: [(matches ? disk : saved).trim()]
+        });
     });
 }

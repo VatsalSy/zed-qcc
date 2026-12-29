@@ -69,8 +69,8 @@ const documentSettings = new Map();
 // Workspace info
 let workspaceFolders = [];
 let workspaceGeneration = 0;
-// Only documents awaiting a refresh can receive a disk reload in flight.
-let awaitingRefresh = new WeakSet();
+// A refresh can still be starting native tools after local checks finish.
+let activeRefresh;
 let clangdRequest = 0;
 const completionContexts = new Map();
 let nextCompletionId = 0;
@@ -187,8 +187,7 @@ connection.onInitialized(async () => {
         connection.workspace.onDidChangeWorkspaceFolders(event => {
             const removed = new Set(event.removed.map(folderKey));
             workspaceFolders = workspaceFolders.filter(folder => !removed.has(folderKey(folder))).concat(event.added);
-            const generation = invalidateSettings();
-            void refreshWorkspace(generation).catch(error => {
+            void runRefresh(refreshWorkspace).catch(error => {
                 connection.console.error(`Failed to refresh language tools: ${error.message}`);
             });
         });
@@ -197,14 +196,12 @@ connection.onInitialized(async () => {
     if (hasConfigurationCapability) {
         connection.client.register(node_1.DidChangeConfigurationNotification.type, undefined);
     }
-    await refreshTools(invalidateSettings(false), true, false);
+    await refreshTools(invalidateSettings(), true, false);
 });
 
-function invalidateSettings(revalidate = true) {
+function invalidateSettings() {
     // Observe changes even if qcc is the only tool and no edit follows.
-    const open = documents.all();
-    awaitingRefresh = new WeakSet(revalidate ? open : []);
-    for (const doc of open) refreshSavedSnapshot(doc);
+    for (const doc of documents.all()) refreshSavedSnapshot(doc);
     documentSettings.clear();
     projectAccess.clear();
     pendingDiagnostics.clear();
@@ -214,16 +211,40 @@ function invalidateSettings(revalidate = true) {
     return generation;
 }
 
+// The native refresh and each local check finish independently. A newer
+// generation owns a separate set, so older completions cannot clear it.
+async function runRefresh(run) {
+    const state = { starting: true, checks: new WeakMap() };
+    activeRefresh = state;
+    for (const doc of documents.all()) state.checks.set(doc, { selecting: true });
+    try {
+        await run(invalidateSettings());
+    } finally {
+        state.starting = false;
+    }
+}
+
+async function revalidateDocument(document) {
+    const { checks } = activeRefresh;
+    const check = { selecting: true };
+    checks.set(document, check);
+    try {
+        await validateTextDocument(document, 'open', check);
+    } finally {
+        if (checks.get(document) === check) checks.delete(document);
+    }
+}
+
 // A client without workspace/configuration pushes settings instead. File and
 // folder notifications refresh paths, but do not replace those preferences.
 connection.onDidChangeConfiguration(async (change) => {
     if (!hasConfigurationCapability) {
         clientSettings = change.settings?.basilisk ?? {};
     }
-    await refreshTools(invalidateSettings(), true);
+    await runRefresh(generation => refreshTools(generation, true));
 });
 connection.onDidChangeWatchedFiles(async () => {
-    await refreshTools(invalidateSettings(), false);
+    await runRefresh(generation => refreshTools(generation, false));
 });
 
 async function refreshTools(generation, reloadDocs, revalidate = true) {
@@ -236,7 +257,7 @@ async function refreshTools(generation, reloadDocs, revalidate = true) {
     // The prior generation's checks were cancelled. Start their replacements
     // even if a new clangd never answers its initialise request.
     if (revalidate) {
-        for (const document of documents.all()) void validateTextDocument(document, 'open');
+        for (const document of documents.all()) void revalidateDocument(document);
     }
     try {
         await ensureClangd(globalSettings, qccAvailable);
@@ -345,12 +366,15 @@ async function diagnosticSettings(uri, relevant, onSave = false) {
 documents.onDidOpen(({ document }) => rememberSaved(document));
 documents.onDidChangeContent(({ document }) => {
     const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
-    // A reload may arrive after the watcher, before settings or the qcc
-    // probe return. Capture a matching revision before a later dirty edit.
-    if (awaitingRefresh.has(document)) refreshSavedSnapshot(document);
+    const check = activeRefresh?.checks.get(document);
+    const reloaded = trigger === 'change' && (activeRefresh?.starting || check) &&
+        refreshSavedSnapshot(document);
     symbolIndex.indexDocument(document);
     forwardDocument(document, trigger);
-    void validateTextDocument(document, trigger);
+    // A check waiting for preferences will pick up the new saved revision.
+    // Replace a check that already selected its input, even during startup.
+    if (reloaded && !check?.selecting) void revalidateDocument(document);
+    else void validateTextDocument(document, trigger);
 });
 /**
  * Document closed
@@ -397,11 +421,11 @@ async function refreshWorkspace(generation) {
     if (generation !== workspaceGeneration) return;
     await globalSettingsReady;
     if (generation !== workspaceGeneration) return;
-    for (const doc of documents.all()) void validateTextDocument(doc, 'open');
+    for (const doc of documents.all()) void revalidateDocument(doc);
     const available = await checkQccAndLog(globalSettings);
     if (generation === workspaceGeneration) await ensureClangd(globalSettings, available);
 }
-async function validateTextDocument(document, trigger) {
+async function validateTextDocument(document, trigger, refresh) {
     const generation = workspaceGeneration;
     const { uri } = document;
     // Keep the exact input for an explicit save. A refresh can also receive
@@ -413,16 +437,16 @@ async function validateTextDocument(document, trigger) {
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
     if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
     const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
-    const refreshing = trigger === 'open' && stillOpen() && awaitingRefresh.delete(document);
+    if (refresh) refresh.selecting = false;
     const pending = pendingDiagnostics.get(uri);
     if (!settings || !stillOpen() || !currentSettings(uri, request) ||
         (pending?.order ?? 0) > order) return;
     const scope = documentSettings.get(uri);
     const checkedLocation = scope.location;
-    if (refreshing) {
-        // A path lookup has already invalidated any lost saved text. Reading
-        // the entry here must not close a restored native document.
-        const current = savedDocuments.get(document);
+    // A lookup may have revoked or superseded our original snapshot.
+    // This read must not close a restored native document.
+    const current = savedDocuments.get(document);
+    if (refresh) {
         if (!scope.failed) {
             // An on-type edit already schedules a check for its own revision.
             if (settings.diagnosticsOnType && version !== document.version) return;
@@ -437,7 +461,9 @@ async function validateTextDocument(document, trigger) {
         }
         saved = current;
     }
-    if (trigger === 'save' && !settings.diagnosticsOnSave) return;
+    // A dirty edit keeps the same saved snapshot. Replacing or removing it
+    // retires the waiting save, even if the newer file also disappears.
+    if (trigger === 'save' && (!settings.diagnosticsOnSave || current !== saved)) return;
     if (scope.failed) {
         // A failed response cannot choose the edit policy or start a check.
         // A retry for the same saved input may still have a result in flight.
@@ -475,7 +501,7 @@ async function validateTextDocument(document, trigger) {
     // refresh was probing qcc. A new settings generation clears this map.
     if (trigger === 'open' && live && pending?.live && pending.version === version &&
         pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
-    const savedText = sameFile(saved?.location, checkedLocation) ? saved.text : null;
+    const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
     const compilerText = live ? text : savedText;
     // Record the input of this check. A later save, or loss of the path,
     // must not hide the completed result while its replacement is pending.
@@ -1073,6 +1099,7 @@ function refreshSavedSnapshot(document) {
     diagnosticsFor(document).refresh(version);
     const sent = clangdDocuments.get(uri);
     if (sent) sent.pendingSave = true;
+    return true;
 }
 
 function savedSnapshot(document, location) {
