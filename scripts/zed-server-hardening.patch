@@ -697,7 +697,7 @@ index 8d9b380..5e9e500 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..802b6bb 100644
+index 86541d9..e652063 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -710,7 +710,7 @@ index 86541d9..802b6bb 100644
  // Create connection and document manager
  const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
  const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.TextDocument);
-@@ -59,17 +62,35 @@ const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.
+@@ -59,17 +62,37 @@ const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.
  const symbolIndex = new symbols_1.SymbolIndex();
  // Settings
  let globalSettings = diagnostics_1.defaultSettings;
@@ -723,6 +723,8 @@ index 86541d9..802b6bb 100644
 -let workspaceFolders = null;
 +let workspaceFolders = [];
 +let workspaceGeneration = 0;
++// Only documents awaiting a refresh can receive a disk reload in flight.
++let awaitingRefresh = new WeakSet();
 +let clangdRequest = 0;
 +const completionContexts = new Map();
 +let nextCompletionId = 0;
@@ -750,7 +752,7 @@ index 86541d9..802b6bb 100644
  // Initialize params cache
  let initializeParams = null;
  // Capability flags
-@@ -112,14 +133,15 @@ const legend = {
+@@ -112,14 +135,15 @@ const legend = {
   */
  connection.onInitialize((params) => {
      initializeParams = params;
@@ -771,7 +773,7 @@ index 86541d9..802b6bb 100644
      const result = {
          capabilities: {
              textDocumentSync: {
-@@ -135,20 +157,15 @@ connection.onInitialize((params) => {
+@@ -135,20 +159,15 @@ connection.onInitialize((params) => {
              // Hover
              hoverProvider: true,
              // Go to definition
@@ -797,7 +799,7 @@ index 86541d9..802b6bb 100644
          }
      };
      if (hasWorkspaceFolderCapability) {
-@@ -164,121 +181,183 @@ connection.onInitialize((params) => {
+@@ -164,121 +183,188 @@ connection.onInitialize((params) => {
   * Server initialized
   */
  connection.onInitialized(async () => {
@@ -828,15 +830,17 @@ index 86541d9..802b6bb 100644
 -            void connection.window.showErrorMessage(message);
 -        }
 -    }
-+    await refreshTools(invalidateSettings(), true, false);
++    await refreshTools(invalidateSettings(false), true, false);
  });
 -/**
 - * Configuration change handler
 - */
 +
-+function invalidateSettings() {
++function invalidateSettings(revalidate = true) {
 +    // Observe changes even if qcc is the only tool and no edit follows.
-+    for (const doc of documents.all()) refreshSavedSnapshot(doc);
++    const open = documents.all();
++    awaitingRefresh = new WeakSet(revalidate ? open : []);
++    for (const doc of open) refreshSavedSnapshot(doc);
 +    documentSettings.clear();
 +    projectAccess.clear();
 +    pendingDiagnostics.clear();
@@ -1041,6 +1045,9 @@ index 86541d9..802b6bb 100644
 +documents.onDidOpen(({ document }) => rememberSaved(document));
 +documents.onDidChangeContent(({ document }) => {
 +    const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
++    // A reload may arrive after the watcher, before settings or the qcc
++    // probe return. Capture a matching revision before a later dirty edit.
++    if (awaitingRefresh.has(document)) refreshSavedSnapshot(document);
 +    symbolIndex.indexDocument(document);
 +    forwardDocument(document, trigger);
 +    void validateTextDocument(document, trigger);
@@ -1063,7 +1070,7 @@ index 86541d9..802b6bb 100644
      connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
      forwardDidClose(event.document);
  });
-@@ -286,25 +365,121 @@ documents.onDidClose(event => {
+@@ -286,25 +372,141 @@ documents.onDidClose(event => {
   * Document saved - run full diagnostics
   */
  documents.onDidSave(async (event) => {
@@ -1104,20 +1111,40 @@ index 86541d9..802b6bb 100644
 +}
 +async function validateTextDocument(document, trigger) {
 +    const generation = workspaceGeneration;
-+    const { uri, version } = document;
-+    // TextDocuments updates the same object in place. A delayed save must
-+    // validate the saved contents, not the next edit.
-+    const text = document.getText();
-+    const saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
++    const { uri } = document;
++    // Keep the exact input for an explicit save. A refresh can also receive
++    // a newer verified disk revision while waiting for scoped settings.
++    let version = document.version;
++    let text = document.getText();
++    let saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
 +    const order = ++nextValidation;
 +    const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
 +    if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
 +    const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
++    const refreshing = trigger === 'open' && stillOpen() && awaitingRefresh.delete(document);
 +    const pending = pendingDiagnostics.get(uri);
 +    if (!settings || !stillOpen() || !currentSettings(uri, request) ||
 +        (pending?.order ?? 0) > order) return;
 +    const scope = documentSettings.get(uri);
 +    const checkedLocation = scope.location;
++    if (refreshing) {
++        // A path lookup has already invalidated any lost saved text. Reading
++        // the entry here must not close a restored native document.
++        const current = savedDocuments.get(document);
++        if (!scope.failed) {
++            // An on-type edit already schedules a check for its own revision.
++            if (settings.diagnosticsOnType && version !== document.version) return;
++            // Syntax hints follow the editor. The compiler can still be
++            // checking a preceding, confirmed save.
++            version = document.version;
++            text = document.getText();
++        } else if (current?.text != null && current !== saved) {
++            // A failed preference reply cannot select an intervening draft.
++            version = current.version;
++            text = current.text;
++        }
++        saved = current;
++    }
 +    if (trigger === 'save' && !settings.diagnosticsOnSave) return;
 +    if (scope.failed) {
 +        // A failed response cannot choose the edit policy or start a check.
@@ -1198,7 +1225,7 @@ index 86541d9..802b6bb 100644
  }
  function mergeStringArrays(primary, secondary) {
      if (!secondary || secondary.length === 0) {
-@@ -321,51 +496,89 @@ function mergeStringArrays(primary, secondary) {
+@@ -321,51 +523,89 @@ function mergeStringArrays(primary, secondary) {
      }
      return merged;
  }
@@ -1324,7 +1351,7 @@ index 86541d9..802b6bb 100644
  }
  function resolveQccIncludePaths(settings, baseDir) {
      const includePaths = settings.qcc?.includePaths ?? [];
-@@ -381,45 +594,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+@@ -381,45 +621,25 @@ function resolveQccIncludePaths(settings, baseDir) {
          }
      };
  }
@@ -1386,7 +1413,7 @@ index 86541d9..802b6bb 100644
      try {
          await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
      }
-@@ -428,29 +621,21 @@ async function refreshBasiliskDocumentation(settings) {
+@@ -428,29 +648,21 @@ async function refreshBasiliskDocumentation(settings) {
          connection.console.warn(message);
      }
  }
@@ -1428,7 +1455,7 @@ index 86541d9..802b6bb 100644
      const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
      const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
      if (!settings.enableDiagnostics) {
-@@ -458,7 +643,7 @@ async function checkQccAndLog(settings) {
+@@ -458,7 +670,7 @@ async function checkQccAndLog(settings) {
      }
      if (!qccAvailable) {
          connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
@@ -1437,7 +1464,7 @@ index 86541d9..802b6bb 100644
      }
      else {
          const label = resolvedQccPath || settings.qccPath;
-@@ -467,25 +652,70 @@ async function checkQccAndLog(settings) {
+@@ -467,25 +679,70 @@ async function checkQccAndLog(settings) {
      return qccAvailable;
  }
  function getWorkspaceRootPath() {
@@ -1523,7 +1550,7 @@ index 86541d9..802b6bb 100644
      if (!shouldEnable) {
          await stopClangd();
          return;
-@@ -493,125 +723,273 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -493,125 +750,273 @@ async function ensureClangd(settings, qccAvailable) {
      if (!initializeParams) {
          return;
      }
@@ -1880,7 +1907,7 @@ index 86541d9..802b6bb 100644
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
      connection.sendDiagnostics({ uri, diagnostics: limited });
-@@ -637,50 +1015,159 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +1042,160 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1922,6 +1949,7 @@ index 86541d9..802b6bb 100644
 +    const text = document.getText();
 +    if (text === saved.text || !toolPolicy.matchesDisk(location, text)) return;
 +    savedDocuments.set(document, { version, location, text });
++    diagnosticsFor(document).refresh(version);
 +    const sent = clangdDocuments.get(uri);
 +    if (sent) sent.pendingSave = true;
 +}
@@ -2077,7 +2105,7 @@ index 86541d9..802b6bb 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +1201,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +1229,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -2123,7 +2151,7 @@ index 86541d9..802b6bb 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +1225,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +1253,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -2132,7 +2160,7 @@ index 86541d9..802b6bb 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +1312,74 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1340,74 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -2223,7 +2251,7 @@ index 86541d9..802b6bb 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1404,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1432,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -2255,7 +2283,7 @@ index 86541d9..802b6bb 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1426,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1454,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -2286,7 +2314,7 @@ index 86541d9..802b6bb 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1449,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1477,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -2318,7 +2346,7 @@ index 86541d9..802b6bb 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1467,38 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1495,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -2384,7 +2412,7 @@ index 86541d9..802b6bb 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1565,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1593,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');

@@ -69,6 +69,8 @@ const documentSettings = new Map();
 // Workspace info
 let workspaceFolders = [];
 let workspaceGeneration = 0;
+// Only documents awaiting a refresh can receive a disk reload in flight.
+let awaitingRefresh = new WeakSet();
 let clangdRequest = 0;
 const completionContexts = new Map();
 let nextCompletionId = 0;
@@ -195,12 +197,14 @@ connection.onInitialized(async () => {
     if (hasConfigurationCapability) {
         connection.client.register(node_1.DidChangeConfigurationNotification.type, undefined);
     }
-    await refreshTools(invalidateSettings(), true, false);
+    await refreshTools(invalidateSettings(false), true, false);
 });
 
-function invalidateSettings() {
+function invalidateSettings(revalidate = true) {
     // Observe changes even if qcc is the only tool and no edit follows.
-    for (const doc of documents.all()) refreshSavedSnapshot(doc);
+    const open = documents.all();
+    awaitingRefresh = new WeakSet(revalidate ? open : []);
+    for (const doc of open) refreshSavedSnapshot(doc);
     documentSettings.clear();
     projectAccess.clear();
     pendingDiagnostics.clear();
@@ -341,6 +345,9 @@ async function diagnosticSettings(uri, relevant, onSave = false) {
 documents.onDidOpen(({ document }) => rememberSaved(document));
 documents.onDidChangeContent(({ document }) => {
     const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
+    // A reload may arrive after the watcher, before settings or the qcc
+    // probe return. Capture a matching revision before a later dirty edit.
+    if (awaitingRefresh.has(document)) refreshSavedSnapshot(document);
     symbolIndex.indexDocument(document);
     forwardDocument(document, trigger);
     void validateTextDocument(document, trigger);
@@ -396,20 +403,40 @@ async function refreshWorkspace(generation) {
 }
 async function validateTextDocument(document, trigger) {
     const generation = workspaceGeneration;
-    const { uri, version } = document;
-    // TextDocuments updates the same object in place. A delayed save must
-    // validate the saved contents, not the next edit.
-    const text = document.getText();
-    const saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
+    const { uri } = document;
+    // Keep the exact input for an explicit save. A refresh can also receive
+    // a newer verified disk revision while waiting for scoped settings.
+    let version = document.version;
+    let text = document.getText();
+    let saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
     const order = ++nextValidation;
     const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
     if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
     const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
+    const refreshing = trigger === 'open' && stillOpen() && awaitingRefresh.delete(document);
     const pending = pendingDiagnostics.get(uri);
     if (!settings || !stillOpen() || !currentSettings(uri, request) ||
         (pending?.order ?? 0) > order) return;
     const scope = documentSettings.get(uri);
     const checkedLocation = scope.location;
+    if (refreshing) {
+        // A path lookup has already invalidated any lost saved text. Reading
+        // the entry here must not close a restored native document.
+        const current = savedDocuments.get(document);
+        if (!scope.failed) {
+            // An on-type edit already schedules a check for its own revision.
+            if (settings.diagnosticsOnType && version !== document.version) return;
+            // Syntax hints follow the editor. The compiler can still be
+            // checking a preceding, confirmed save.
+            version = document.version;
+            text = document.getText();
+        } else if (current?.text != null && current !== saved) {
+            // A failed preference reply cannot select an intervening draft.
+            version = current.version;
+            text = current.text;
+        }
+        saved = current;
+    }
     if (trigger === 'save' && !settings.diagnosticsOnSave) return;
     if (scope.failed) {
         // A failed response cannot choose the edit policy or start a check.
@@ -1043,6 +1070,7 @@ function refreshSavedSnapshot(document) {
     const text = document.getText();
     if (text === saved.text || !toolPolicy.matchesDisk(location, text)) return;
     savedDocuments.set(document, { version, location, text });
+    diagnosticsFor(document).refresh(version);
     const sent = clangdDocuments.get(uri);
     if (sent) sent.pendingSave = true;
 }
