@@ -477,10 +477,12 @@ async function validateTextDocument(document, trigger, refresh) {
         // A waiting save cannot override them after losing its binding.
         if (current !== saved && (current || savedDuringRefresh)) return;
     }
+    const prior = localDiagnostics.get(uri);
+    const matches = check => check?.generation === generation && check.version === version && !check.retargeted &&
+        (!checkedLocation || sameLocation(check.location, checkedLocation));
     if (scope.failed) {
         // A failed response cannot choose the edit policy or start a check.
         // A retry for the same saved input may still have a result in flight.
-        const prior = localDiagnostics.get(uri);
         if (trigger === 'change') {
             // Retire a superseded live result without starting any new check.
             if (prior && !currentDisplay(prior, document)) {
@@ -489,8 +491,6 @@ async function validateTextDocument(document, trigger, refresh) {
             }
             return;
         }
-        const matches = check => check?.generation === generation && check.version === version &&
-            (!checkedLocation || sameLocation(check.location, checkedLocation));
         const fallback = { order, generation, version, location: checkedLocation };
         if (!matches(pending)) pendingDiagnostics.set(uri, fallback);
         if (!matches(prior)) {
@@ -515,6 +515,17 @@ async function validateTextDocument(document, trigger, refresh) {
     if (live && trigger !== 'change' && pending?.live && pending.version === version &&
         pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
     const compilerText = live ? text : savedText;
+    // A repeated save can lose its file while waiting for preferences.
+    // Hints alone must not replace a matching saved check or cancel it.
+    if (trigger === 'save' && (compilerText === null || !checkedLocation)) {
+        const retain = check => (check?.checkedSave || (live && check?.live)) &&
+            matches(check) && currentDisplay(check, document);
+        if (retain(prior)) {
+            publishDiagnostics(uri, settings);
+            return;
+        }
+        if (retain(pending)) return;
+    }
     // Record the input of this check. A later save, or loss of the path,
     // must not hide the completed result while its replacement is pending.
     const checkedSave = savedText !== null && (!live || version === saved.version);
@@ -1051,7 +1062,7 @@ function publishDiagnostics(uri, settings, includeClangd = true) {
         const eligible = location
             ? sameLocation(checked.location, location) && (!checked.interrupted || sameBuffer)
             : checked.generation === workspaceGeneration;
-        if (eligible && (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave))) {
+        if (eligible && !checked.retargeted && (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave))) {
             local.push(...checked.compiler);
         }
     }
@@ -1095,6 +1106,12 @@ function rememberSaved(document) {
 function observeFile(uri, location) {
     const saved = savedDocuments.get(documents.get(uri));
     if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
+    // An out-of-project link and a missing file both have no admitted
+    // location. Only an observed change of target retires a compiler report.
+    if (!location) return;
+    for (const check of [localDiagnostics.get(uri), pendingDiagnostics.get(uri)]) {
+        if (check?.location && !sameFile(check.location, location)) check.retargeted = true;
+    }
 }
 
 // A reload can arrive as an ordinary edit, with no save notification.
