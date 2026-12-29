@@ -200,7 +200,7 @@ connection.onInitialized(async () => {
 
 function invalidateSettings() {
     // Observe changes even if qcc is the only tool and no edit follows.
-    for (const doc of documents.all()) savedSnapshot(doc);
+    for (const doc of documents.all()) refreshSavedSnapshot(doc);
     documentSettings.clear();
     projectAccess.clear();
     pendingDiagnostics.clear();
@@ -513,10 +513,13 @@ function explainOnce(message) {
     policyNotices.add(message);
     connection.console.info(message);
 }
+function hasLaunchSettings(config) {
+    return config.qccPath !== undefined || config.basiliskPath !== undefined ||
+        ['path', 'args', 'compileCommandsDir', 'fallbackFlags'].some(key => config.clangd?.[key] !== undefined);
+}
 function mergeSettings(base, partial = {}) {
     partial = partial || {};
-    if (partial.qccPath !== undefined || partial.basiliskPath !== undefined ||
-        ['path', 'args', 'compileCommandsDir', 'fallbackFlags'].some(key => partial.clangd?.[key] !== undefined)) {
+    if (hasLaunchSettings(partial)) {
         explainOnce('The server ignores client launch settings (qccPath, basiliskPath, clangd.path, clangd.args, ' +
             'clangd.compileCommandsDir and clangd.fallbackFlags). Use BASILISK_QCC_PATH, BASILISK_CLANGD_PATH ' +
             'and BASILISK in the editor environment for trusted paths.');
@@ -562,6 +565,11 @@ function applyProjectConfig(base, startDir) {
     }
     // Projects can opt out and select a diagnostic view. They never choose
     // a binary, enable native access, or supply invocation flags.
+    if (hasLaunchSettings(result.config)) {
+        explainOnce('The server ignores launch settings in .comphy-basilisk. Use BASILISK_QCC_PATH, ' +
+            'BASILISK_CLANGD_PATH and BASILISK in the editor environment. Projects can still specify ' +
+            'include paths, select a diagnostics mode or disable clangd.');
+    }
     const clangd = result.config.clangd;
     const disabled = clangd?.enabled === false || clangd?.mode === 'disabled';
     return mergeSettings(base, {
@@ -1021,6 +1029,22 @@ function rememberSaved(document) {
 function observeFile(uri, location) {
     const saved = savedDocuments.get(documents.get(uri));
     if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
+}
+
+// A reload can arrive as an ordinary edit, with no save notification.
+// At refresh, adopt the live revision only if the same admitted file now
+// contains that exact text. Later edits must not change this snapshot.
+function refreshSavedSnapshot(document) {
+    const saved = savedSnapshot(document);
+    if (!saved?.location || saved.version === document.version) return;
+    const { uri, version } = document;
+    const location = toolPolicy.documentLocation(uri, nativeRoots());
+    if (!sameFile(saved.location, location) || saved.text === null) return;
+    const text = document.getText();
+    if (text === saved.text || !toolPolicy.matchesDisk(location, text)) return;
+    savedDocuments.set(document, { version, location, text });
+    const sent = clangdDocuments.get(uri);
+    if (sent) sent.pendingSave = true;
 }
 
 function savedSnapshot(document, location) {
