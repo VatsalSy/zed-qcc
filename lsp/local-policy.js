@@ -39,7 +39,7 @@ function contains(root, candidate) {
         !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
-function createPolicy(env) {
+function createPolicy(env, observeFile) {
     const allowed = new Set(
         (env.BASILISK_QCC_TRUSTED_ROOTS || '').split(path.delimiter)
             .map(localDirectory).filter(Boolean)
@@ -69,6 +69,7 @@ function createPolicy(env) {
     function inspectLocation(uri, roots) {
         const file = filePath(uri);
         if (!file || !roots?.length) return null;
+        let entry = null;
         try {
             // Resolve the parent separately: qcc includes this directory
             // even when the final component is a link to another project.
@@ -76,11 +77,12 @@ function createPolicy(env) {
             const target = fs.realpathSync(file);
             const root = ownerOf(directory, roots);
             const targetRoot = ownerOf(target, roots);
-            if (!fs.statSync(target).isFile()) return null;
-            return { directory, target, root, targetRoot };
+            if (fs.statSync(target).isFile()) entry = { directory, target, root, targetRoot };
         } catch {
-            return null;
+            // A missing target is distinct from a file outside the selected roots.
         }
+        observeFile?.(uri, entry);
+        return entry;
     }
     function documentLocation(uri, uris) {
         const entry = inspectLocation(uri, approvedRoots(uris));

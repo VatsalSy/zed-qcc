@@ -54,7 +54,7 @@ const basiliskDetect_1 = require("./basiliskDetect");
 const projectConfig_1 = require("./projectConfig");
 const { resolveExecutableOnPath } = require("./pathUtils");
 const { createPolicy, filePath: localFilePath, openDocument, DiagnosticCache } = require("./local-policy");
-const toolPolicy = createPolicy(process.env);
+const toolPolicy = createPolicy(process.env, observeFile);
 // Create connection and document manager
 const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
 const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.TextDocument);
@@ -76,6 +76,11 @@ let nextCompletionId = 0;
 let clangdClient = null;
 let clangdRoots = new Map();
 const clangdDocuments = new Map();
+// The same native process can receive several opens for one editor URI.
+const nativeVersions = new Map();
+// Keep the client's veto across tab closes until a current reply for
+// an identifiable file replaces it.
+const scopedOptOuts = new Set();
 let clangdGeneration = -1;
 const restartReports = new Map();
 const projectAccess = new Map();
@@ -269,6 +274,7 @@ function getDocumentSettings(resource, onSave = false) {
         if (!project.clangd.enabled) merged.clangd.enabled = false;
         const base = location?.root || getWorkspaceRootPath() || path.dirname(vscode_uri_1.URI.parse(resource).fsPath);
         entry.settings = resolveQccIncludePaths(merged, base);
+        applyScopedPreference(resource, config?.clangd, location);
         return entry.settings;
     }, () => {
         if (!current()) return null;
@@ -276,11 +282,28 @@ function getDocumentSettings(resource, onSave = false) {
         // settings refresh can retry once without a background retry loop.
         entry.failed = true;
         entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
+        applyScopedPreference(resource, { enabled: false }, location);
         return entry.settings;
     });
     documentSettings.set(resource, entry);
     return entry.result;
 }
+function applyScopedPreference(uri, preference, location) {
+    const document = documents.get(uri);
+    if (!document) return;
+    if (preference?.enabled === false || preference?.mode === 'disabled') {
+        scopedOptOuts.add(uri);
+        // A clangd preference does not invalidate a completed qcc check.
+        if (clangdDocuments.has(uri) || restartReports.has(uri)) forwardDidClose(document);
+    } else if (scopedOptOuts.has(uri)) {
+        // A wholly external header affects workspace search but never
+        // enters the native client. A missing project file must still wait.
+        if (!location && !toolPolicy.externalLocation(uri, nativeRoots())) return;
+        scopedOptOuts.delete(uri);
+        if (location) forwardDocument(document, 'refresh');
+    }
+}
+
 // An editor can replace or restore a file without changing its text version.
 function currentSettings(uri, request) {
     const entry = documentSettings.get(uri);
@@ -396,14 +419,19 @@ async function validateTextDocument(document, trigger) {
     pendingDiagnostics.set(uri, order);
     // A refresh can revisit a dirty editor buffer. Keep local syntax hints
     // live, but only send saved text to qcc when on-type checks are off.
-    const compilerText = settings.diagnosticsOnType && trigger !== 'save'
-        ? text : sameFile(saved?.location, checkedLocation) ? saved.text : null;
+    const live = settings.diagnosticsOnType && trigger !== 'save';
+    const savedText = sameFile(saved?.location, checkedLocation) ? saved.text : null;
+    const compilerText = live ? text : savedText;
+    // Record the input of this check. A later save, or loss of the path,
+    // must not hide the completed result while its replacement is pending.
+    const checkedSave = savedText !== null && (!live || version === saved.version);
     const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings, trigger);
     // The compiler read the captured buffer, even if its file has since
     // vanished. Keep that result until a newer eligible check takes over.
     if (!stillOpen() || pendingDiagnostics.get(uri) !== order) return;
     const location = toolPolicy.documentLocation(uri, nativeRoots());
-    localDiagnostics.set(uri, { ...diagnostics, location: checkedLocation });
+    const checked = { ...diagnostics, location: checkedLocation, checkedSave, settings, generation };
+    localDiagnostics.set(uri, checked);
     const latest = documentSettings.get(uri);
     if (latest?.settings && currentSettings(uri, latest.result)) {
         publishDiagnostics(uri, latest.settings);
@@ -412,6 +440,9 @@ async function validateTextDocument(document, trigger) {
         // pending. Keep the checked view only in its original project.
         publishDiagnostics(uri, settings, sameLocation(checkedLocation, location));
     }
+    // A completed check can still describe the editor while the file is
+    // missing. Do not publish that compiler result again after replacement.
+    if (!sameLocation(checkedLocation, location)) checked.compiler = [];
 }
 function mergeStringArrays(primary, secondary) {
     if (!secondary || secondary.length === 0) {
@@ -583,6 +614,7 @@ function sameLocation(left, right) {
 // Directory links follow the physical project. For a file link, both
 // physical projects must be selected and each directory must allow forwarding.
 function clangdLocation(uri, roots = clangdRoots) {
+    if (scopedOptOuts.has(uri)) return null;
     const location = toolPolicy.documentLocation(uri, nativeRoots());
     if (!location) return null;
     const selected = new Set(roots.values());
@@ -679,11 +711,14 @@ async function ensureClangd(settings, qccAvailable) {
         if (!sent || !sameLocation(sent.location, clangdLocation(uri))) return;
         // A versioned reply can still describe the last save after another
         // edit. Unversioned replies require a synchronised current buffer.
-        const revision = Number.isInteger(version) ? version : doc.version;
+        const confirmed = Number.isInteger(version);
+        const revision = !confirmed ? doc.version : version === sent.nativeVersion
+            ? sent.version : version === sent.saved?.nativeVersion ? sent.saved.version : null;
+        if (revision === null) return;
         const current = revision === doc.version && revision === sent.version;
         // A save can be waiting for settings even after its edit reached clangd.
         const snapshot = savedDocuments.get(doc);
-        const saved = Number.isInteger(version) && revision === snapshot?.version &&
+        const saved = confirmed && snapshot?.text != null && revision === snapshot.version &&
             sameFile(snapshot.location, sent.location) &&
             (revision === sent.version || revision === sent.saved?.version);
         if (!current && !saved) return;
@@ -696,14 +731,14 @@ async function ensureClangd(settings, qccAvailable) {
         // change. clangd may never send another report for an unchanged file.
         const text = current ? doc.getText() : snapshot.text;
         const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, text);
-        const report = cache.record(revision, normalized, filtered, doc.version, Number.isInteger(version));
+        const report = cache.record(revision, normalized, filtered, doc.version, confirmed);
         const generation = workspaceGeneration;
         const relevant = () => generation === workspaceGeneration && client === clangdClient &&
             documents.get(uri) === doc && clangdDiagnostics.get(uri) === cache &&
             (cache.saved === report || (cache.latest === report && doc.version === revision));
         void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
             if (!settings || !relevant() || !currentSettings(uri, request) || !syncedWithClangd(doc)) return;
-            if (!report.confirmed && !warnedUnversioned && settings.diagnosticsOnSave &&
+            if (!report.confirmed && diagnostics.length && !warnedUnversioned && settings.diagnosticsOnSave &&
                 !settings.diagnosticsOnType && settings.clangd.diagnosticsMode !== 'none') {
                 warnedUnversioned = true;
                 connection.console.warn('Save-only mode needs versioned diagnostics. Ignoring unversioned clangd reports.');
@@ -761,6 +796,7 @@ async function stopClangd(restarting = false) {
     }
     clangdRoots.clear();
     clangdDocuments.clear();
+    nativeVersions.clear();
     completionContexts.clear();
     clangdConfigKey = null;
     clangdDiagnostics.clear();
@@ -777,6 +813,7 @@ function coversWorkspace(external) {
     // A system header opened outside the project need not be sent to
     // clangd. An unsaved or excluded project buffer needs the local index.
     for (const doc of documents.all()) {
+        if (scopedOptOuts.has(doc.uri)) return false;
         if (syncedWithClangd(doc)) continue;
         const location = toolPolicy.externalLocation(doc.uri, roots);
         if (!location) return false;
@@ -858,9 +895,10 @@ function publishDiagnostics(uri, settings, includeClangd = true) {
     // belongs to the project that supplied its headers.
     const checked = localDiagnostics.get(uri);
     const local = checked?.quick.slice() ?? [];
-    if (checked?.compiler.length) {
+    if (checked?.compiler.length && settings.enableDiagnostics) {
         const location = toolPolicy.documentLocation(uri, nativeRoots());
-        if (!location || sameLocation(checked.location, location)) local.push(...checked.compiler);
+        if ((settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave)) &&
+            (!location || sameLocation(checked.location, location))) local.push(...checked.compiler);
     }
     const merged = dedupeDiagnostics([...clangd, ...local]);
     const limited = merged.slice(0, settings.maxNumberOfProblems);
@@ -895,15 +933,34 @@ function rememberSaved(document) {
     savedDocuments.set(document, { version, location, text: location ? document.getText() : null });
 }
 
+// A lookup can be the only observation of a broken link or a missing
+// file. Completed diagnostics may still describe the open editor buffer,
+// but its saved text must never be staged or replayed at a later target.
+function observeFile(uri, location) {
+    const saved = savedDocuments.get(documents.get(uri));
+    if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
+}
+
 function savedSnapshot(document, location) {
     const saved = savedDocuments.get(document);
     // Temporary exclusion does not move the file. A missing file or a
     // changed link requires a new open or save, even at the same version.
-    if (!saved?.location || sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
+    if (!saved?.location) return saved;
+    if (saved.text !== null && sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
     savedDocuments.delete(document);
     // A file can return before the settings response. Retire the native
     // copy too, so reopening the same version asks for fresh diagnostics.
-    forwardDidClose(document);
+    forwardDidClose(document, true);
+}
+
+// An editor may restart its version count on reopen. Keep native versions
+// increasing per path until the client exits, including across didClose.
+function nextNativeVersion(uri, version) {
+    const file = localFilePath(uri);
+    const previous = nativeVersions.get(file);
+    const next = previous === undefined ? version : Math.max(previous + 1, version);
+    nativeVersions.set(file, next);
+    return next;
 }
 
 function forwardDocument(document, trigger) {
@@ -918,9 +975,13 @@ function forwardDocument(document, trigger) {
         return;
     }
     const previous = restartReports.get(uri);
-    restartReports.delete(uri);
-    if (prior && !sameLocation(prior.location, location)) forwardDidClose(document);
+    const membership = prior || previous;
+    if (membership && !sameLocation(membership.location, location)) {
+        const physical = toolPolicy.documentLocation(uri, nativeRoots());
+        forwardDidClose(document, !sameLocation(membership.location, physical));
+    }
     if (!location) return;
+    restartReports.delete(uri);
     const saved = sameFile(snapshot?.location, location) ? snapshot : null;
     if (!saved && snapshot?.version === version) {
         // A clean buffer can become eligible for the first time after opening.
@@ -928,12 +989,13 @@ function forwardDocument(document, trigger) {
     }
 
     const update = (revision, text, options = {}) => {
+        const nativeVersion = nextNativeVersion(uri, revision);
         clangdClient.notify('textDocument/didChange', {
-            textDocument: { uri, version: revision },
+            textDocument: { uri, version: nativeVersion },
             contentChanges: [{ text }],
             ...options
         });
-        clangdDocuments.set(uri, { version: revision, location, saved: clangdDocuments.get(uri).saved });
+        clangdDocuments.set(uri, { version: revision, nativeVersion, location, saved: clangdDocuments.get(uri).saved });
     };
     if (!clangdDocuments.has(uri)) {
         const cache = diagnosticsFor(document);
@@ -941,11 +1003,12 @@ function forwardDocument(document, trigger) {
         // didOpen gets a report for its own revision. If no report survived
         // for the last save, open it first and then send the current edit.
         const first = saved && !cache.saved ? saved : { version, text: document.getText() };
+        const nativeVersion = nextNativeVersion(uri, first.version);
         clangdClient.notify('textDocument/didOpen', {
-            textDocument: { uri, languageId, version: first.version, text: first.text }
+            textDocument: { uri, languageId, version: nativeVersion, text: first.text }
         });
-        const initial = first.version === snapshot?.version ? first : null;
-        clangdDocuments.set(uri, { version: first.version, location, saved: initial });
+        const initial = first.version === snapshot?.version ? { version: first.version, nativeVersion } : null;
+        clangdDocuments.set(uri, { version: first.version, nativeVersion, location, saved: initial });
     } else if (trigger === 'save' || (prior.pendingSave && saved)) {
         const check = saved || { version, text: document.getText() };
         const sent = clangdDocuments.get(uri);
@@ -958,20 +1021,37 @@ function forwardDocument(document, trigger) {
         } else if (!cache.hasReport(check.version)) {
             // Request the current revision without resending the edit.
             clangdClient.notify('textDocument/didChange', {
-                textDocument: { uri, version: check.version }, contentChanges: [], ...request
+                textDocument: { uri, version: sent.nativeVersion }, contentChanges: [], ...request
             });
         }
         const active = clangdDocuments.get(uri);
-        active.saved = check;
+        active.saved = { version: check.version, nativeVersion: active.nativeVersion };
         active.pendingSave = false;
         clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
     }
     if (clangdDocuments.get(uri).version !== version) update(version, document.getText());
 }
-function forwardDidClose(document) {
+function forwardDidClose(document, fileChanged = false) {
     const { uri } = document;
+    const view = restartReports.get(uri) || clangdDiagnostics.get(uri);
     restartReports.delete(uri);
     clangdDiagnostics.delete(uri);
+    // Save-only edits do not schedule a new publication. Withdraw the old
+    // native view now, without dropping the editor's quick syntax hints.
+    const checked = localDiagnostics.get(uri);
+    const retire = fileChanged && checked?.compiler.length;
+    const moved = retire && !sameLocation(checked.location, toolPolicy.documentLocation(uri, nativeRoots()));
+    // Never reuse a retired input. Returning to the same path on hover
+    // does not itself replace the last saved result in the editor.
+    if (retire) checked.compiler = [];
+    if (documents.get(uri) === document && (view?.visible || view?.savedView || moved)) {
+        const scope = documentSettings.get(uri);
+        // A failed lookup disables new checks. It is not a user preference
+        // to hide a completed saved check from the current workspace.
+        const display = scope?.failed && checked?.checkedSave && checked.generation === workspaceGeneration
+            ? checked.settings : scope?.settings || globalSettings;
+        publishDiagnostics(uri, display, false);
+    }
     if (!clangdDocuments.delete(uri)) return;
     if (clangdClient?.isReady()) {
         clangdClient.notify('textDocument/didClose', { textDocument: { uri } });
@@ -1128,11 +1208,14 @@ async function requestClangd(method, params, external) {
     const version = document?.version;
     // Undefined means no native answer. A successful null or empty list
     // can instead mean that clangd found no matching location.
-    if (!clangdReady() || (uri && (!document || !clangdDocuments.has(uri)))) return undefined;
-    const sent = uri && clangdDocuments.get(uri);
+    if (!clangdReady() || (uri && !document)) return undefined;
+    const waitingForScope = scopedOptOuts.has(uri);
+    if (uri && !waitingForScope && !clangdDocuments.has(uri)) return undefined;
+    let sent = uri && clangdDocuments.get(uri);
     const requestedLocation = uri && toolPolicy.documentLocation(uri, nativeRoots());
     const config = uri ? getDocumentSettings(uri) : null;
     const settings = config ? await config : globalSettings;
+    if (waitingForScope && !sent) sent = clangdDocuments.get(uri);
     const current = (paths) => {
         // A revoked or replaced client can fall back to the unchanged
         // document. Never look up an old position in a different edit.
