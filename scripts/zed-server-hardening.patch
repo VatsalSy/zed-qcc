@@ -697,7 +697,7 @@ index 8d9b380b01690c53d92c82a2b08e62b07ddaa1c9..5e9e500c61058e64a39fa6196bfb923d
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9b010c16c1285bc4d56b1d4709e25092f9..541fdb43e559725ada0fada8e31797cc9494feef 100644
+index 86541d9b010c16c1285bc4d56b1d4709e25092f9..51c6868e2bfca06cccdf596eaa20a2671b939f41 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -1931,9 +1931,9 @@ index 86541d9b010c16c1285bc4d56b1d4709e25092f9..541fdb43e559725ada0fada8e31797cc
 +    if (!sameLocation(checked.location, location)) return false;
 +
 +    // A folder refresh can leave the same document open in the same
-+    // project. Keep its current live result until the replacement arrives.
++    // project. On-type diagnostics can come from an edit or an explicit save.
 +    if (!checked.interrupted || currentBuffer(checked, document) ||
-+        (checked.live && checked.version === document.version)) return true;
++        (checked.settings.diagnosticsOnType && checked.version === document.version)) return true;
 +
 +    // A newer draft cannot establish what returned at this path. Resolve
 +    // the interruption once to avoid reading the file on every edit.

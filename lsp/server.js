@@ -1047,9 +1047,9 @@ function compilerReportVisible(checked, document) {
     if (!sameLocation(checked.location, location)) return false;
 
     // A folder refresh can leave the same document open in the same
-    // project. Keep its current live result until the replacement arrives.
+    // project. On-type diagnostics can come from an edit or an explicit save.
     if (!checked.interrupted || currentBuffer(checked, document) ||
-        (checked.live && checked.version === document.version)) return true;
+        (checked.settings.diagnosticsOnType && checked.version === document.version)) return true;
 
     // A newer draft cannot establish what returned at this path. Resolve
     // the interruption once to avoid reading the file on every edit.

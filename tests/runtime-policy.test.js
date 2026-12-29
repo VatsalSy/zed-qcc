@@ -2488,6 +2488,7 @@ if [ "$line" = 'scalar saved;' ] && [ ! -f "$0.pass" ] && [ ! -L "$0.input" ]; t
     ln -s "$PWD/$input" "$0.input"
     while [ -f "$0.gate" ]; do sleep 0.02; done
 fi
+if [ -f "$0.message" ]; then read line < "$0.message"; fi
 printf '%s:1:1: ${severity}: %s\\n' "$input" "$line" >&2
 `, { mode: 0o700 });
     return qcc;
@@ -2863,22 +2864,27 @@ for (const timing of ['before removal', 'after removal', 'after the edit']) {
             } finally {
                 if (fs.existsSync(qcc + '.gate')) await held.release();
             }
+            const recovery = client.received.length;
             fs.writeFileSync(f.document, changed ? 'scalar other;\n' : text);
             await edit(3);
-            assert.deepEqual(visible(), changed ? [] : [text.trim()]);
+            const report = await client.receive((m, i) => i >= recovery && reported(m));
+            const expected = changed ? [] : [text.trim()];
+            assert.deepEqual(warnings(report), expected);
+            assert.deepEqual(visible(), expected);
             assert.equal(fs.readFileSync(qcc + '.checked', 'utf8'), text);
         });
     }
 }
 
-for (const edited of [false, true]) {
-    const revision = edited ? 'the current draft' : 'the open revision';
+for (const revision of ['the open revision', 'the current draft', 'an explicit save']) {
+    const edited = revision === 'the current draft';
+    const save = revision === 'an explicit save';
     test(`a folder refresh after file loss keeps the on-type warning for ${revision}`, { timeout: 10000 }, async t => {
         if (process.platform === 'win32') return t.skip('POSIX fixture');
         const f = fixture(t);
         const qcc = savedCompiler(f);
         fs.writeFileSync(qcc + '.pass', '');
-        const configuration = { diagnosticsOnType: true, diagnosticsOnSave: false, clangd: { mode: 'augment' } };
+        const configuration = { diagnosticsOnType: true, diagnosticsOnSave: save, clangd: { mode: 'augment' } };
         const { client, open } = await navigationClient(t, {
             f, qcc, configuration, roots: [f.root, f.sibling], immediateHover: true
         });
@@ -2895,6 +2901,13 @@ for (const edited of [false, true]) {
             } });
             await client.receive(m => published(m) && warnings(m).includes(text.trim()));
         }
+        const expected = save ? 'saved revision' : text.trim();
+        if (save) {
+            // Mark the save result so a late report from opening cannot satisfy the check.
+            fs.writeFileSync(qcc + '.message', expected + '\n');
+            client.send({ method: 'textDocument/didSave', params: { textDocument } });
+            await client.receive(m => published(m) && warnings(m).includes(expected));
+        }
         fs.renameSync(f.document, f.document + '.away');
         client.send({ id: 10, method: 'textDocument/hover', params: { textDocument, position: { line: 0, character: 1 } } });
         await client.receive(m => m.id === 10 && !m.method);
@@ -2908,7 +2921,7 @@ for (const edited of [false, true]) {
         try {
             await client.receive((m, i) => i >= start && published(m) && m.params.diagnostics.some(d => d.source === 'clangd'));
             const reports = client.received.slice(start).filter(published);
-            assert.deepEqual(reports.map(warnings), reports.map(() => [text.trim()]));
+            assert.deepEqual(reports.map(warnings), reports.map(() => [expected]));
         } finally {
             await check.release();
         }
