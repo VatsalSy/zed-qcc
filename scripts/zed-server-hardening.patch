@@ -1,5 +1,5 @@
 diff --git a/lsp/basiliskDetect.js b/lsp/basiliskDetect.js
-index eb7f80e..ce93df9 100644
+index eb7f80e5a0a367fdcaee57266d8df172e265e6ff..ce93df9e667f21f2a7994d97852db2fcdf456eb2 100644
 --- a/lsp/basiliskDetect.js
 +++ b/lsp/basiliskDetect.js
 @@ -15,7 +15,10 @@ const BASILISK_TOKENS = [
@@ -22,7 +22,7 @@ index eb7f80e..ce93df9 100644
 \ No newline at end of file
 +//# sourceMappingURL=basiliskDetect.js.map
 diff --git a/lsp/basiliskDocs.js b/lsp/basiliskDocs.js
-index 356f969..8098f3d 100644
+index 356f969546b1c20b35e2b15d1bb757d5e13809f7..8098f3d08165fbda01362b3f1c3cbd08bb3065c7 100644
 --- a/lsp/basiliskDocs.js
 +++ b/lsp/basiliskDocs.js
 @@ -56,6 +56,7 @@ const MAX_LOOKAHEAD_LINES = 40;
@@ -76,7 +76,7 @@ index 356f969..8098f3d 100644
 \ No newline at end of file
 +//# sourceMappingURL=basiliskDocs.js.map
 diff --git a/lsp/basiliskLanguage.js b/lsp/basiliskLanguage.js
-index 9668d3b..30c1212 100644
+index 9668d3b8171e7d254967c19aae291a27111fd72a..30c12120e84a9fe6c2d732bc96bfe9f0cf21089e 100644
 --- a/lsp/basiliskLanguage.js
 +++ b/lsp/basiliskLanguage.js
 @@ -809,7 +809,11 @@ function createCompletionItems() {
@@ -99,7 +99,7 @@ index 9668d3b..30c1212 100644
 \ No newline at end of file
 +//# sourceMappingURL=basiliskLanguage.js.map
 diff --git a/lsp/clangdClient.js b/lsp/clangdClient.js
-index 49c6b08..00b1cff 100644
+index 49c6b082635c6d03133eb4b17dc2898fae5d3757..00b1cff7eb753a63e2fbe89966696a37a44ab281 100644
 --- a/lsp/clangdClient.js
 +++ b/lsp/clangdClient.js
 @@ -16,10 +16,11 @@ class ClangdClient {
@@ -258,7 +258,7 @@ index 49c6b08..00b1cff 100644
 \ No newline at end of file
 +//# sourceMappingURL=clangdClient.js.map
 diff --git a/lsp/clangdConfig.js b/lsp/clangdConfig.js
-index a65850a..0d4882c 100644
+index a65850a6e6abb1ca097f2d12cc25895c24812a43..0d4882c6e1a755650d40dc341c164133dc09cabf 100644
 --- a/lsp/clangdConfig.js
 +++ b/lsp/clangdConfig.js
 @@ -79,9 +79,13 @@ function resolveBasiliskRoot(settings, rootPath) {
@@ -285,7 +285,7 @@ index a65850a..0d4882c 100644
 \ No newline at end of file
 +//# sourceMappingURL=clangdConfig.js.map
 diff --git a/lsp/diagnostics.js b/lsp/diagnostics.js
-index d41a2c9..a9cf7c8 100644
+index d41a2c966c7d455dbe6b20b90aed7a5c6e2d9549..a9cf7c8308eff1c8dcf411d68cc013afaedfea24 100644
 --- a/lsp/diagnostics.js
 +++ b/lsp/diagnostics.js
 @@ -51,6 +51,7 @@ const path = __importStar(require("path"));
@@ -507,7 +507,7 @@ index d41a2c9..a9cf7c8 100644
 \ No newline at end of file
 +//# sourceMappingURL=diagnostics.js.map
 diff --git a/lsp/pathUtils.js b/lsp/pathUtils.js
-index 1102606..6cdb100 100644
+index 1102606bbead4021ff6fdcc15c4100d36ea50eac..6cdb100f3ecc930f61932c654d067f9adb985be6 100644
 --- a/lsp/pathUtils.js
 +++ b/lsp/pathUtils.js
 @@ -65,7 +65,7 @@ function resolveExecutableOnPath(command) {
@@ -556,7 +556,7 @@ index 1102606..6cdb100 100644
 \ No newline at end of file
 +//# sourceMappingURL=pathUtils.js.map
 diff --git a/lsp/projectConfig.js b/lsp/projectConfig.js
-index 8d9b380..5e9e500 100644
+index 8d9b380b01690c53d92c82a2b08e62b07ddaa1c9..5e9e500c61058e64a39fa6196bfb923d500cb620 100644
 --- a/lsp/projectConfig.js
 +++ b/lsp/projectConfig.js
 @@ -38,7 +38,7 @@ var __importStar = (this && this.__importStar) || (function () {
@@ -697,7 +697,7 @@ index 8d9b380..5e9e500 100644
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9..8ff47f5 100644
+index 86541d9b010c16c1285bc4d56b1d4709e25092f9..541fdb43e559725ada0fada8e31797cc9494feef 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -1095,7 +1095,7 @@ index 86541d9..8ff47f5 100644
      connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
      forwardDidClose(event.document);
  });
-@@ -286,25 +399,163 @@ documents.onDidClose(event => {
+@@ -286,25 +399,167 @@ documents.onDidClose(event => {
   * Document saved - run full diagnostics
   */
  documents.onDidSave(async (event) => {
@@ -1186,17 +1186,23 @@ index 86541d9..8ff47f5 100644
 +    const prior = localDiagnostics.get(uri);
 +    const matches = check => check?.generation === generation && check.version === version && !check.retargeted &&
 +        (!checkedLocation || sameLocation(check.location, checkedLocation));
++    if (trigger === 'change' && (scope.failed || !settings.diagnosticsOnType)) {
++        // A change can be the first observation of a restored or retargeted
++        // file. In save-only mode neither tool necessarily sends a new report.
++        const stale = scope.failed && prior && !currentDisplay(prior, document);
++        if (stale) localDiagnostics.delete(uri);
++        if (stale || (prior?.compiler.length && (prior.retargeted || (prior.interrupted && checkedLocation)))) {
++            publishDiagnostics(uri, settings, !scope.failed);
++        }
+         return;
+     }
+-    const version = document.version;
+-    localDiagnosticsVersion.set(document.uri, version);
+-    const diagnostics = await collectLocalDiagnostics(document, settings, trigger);
+-    if (localDiagnosticsVersion.get(document.uri) !== version) {
 +    if (scope.failed) {
 +        // A failed response cannot choose the edit policy or start a check.
 +        // A retry for the same saved input may still have a result in flight.
-+        if (trigger === 'change') {
-+            // Retire a superseded live result without starting any new check.
-+            if (prior && !currentDisplay(prior, document)) {
-+                localDiagnostics.delete(uri);
-+                publishDiagnostics(uri, settings, false);
-+            }
-+            return;
-+        }
 +        const fallback = { order, generation, version, location: checkedLocation };
 +        if (!matches(pending)) pendingDiagnostics.set(uri, fallback);
 +        if (!matches(prior)) {
@@ -1205,19 +1211,15 @@ index 86541d9..8ff47f5 100644
 +        } else if (trigger === 'save') {
 +            // A dirty refresh may already have checked this exact revision.
 +            prior.checkedSave = true;
-+            if (sameLocation(prior.location, checkedLocation) && sameFile(saved?.location, checkedLocation)) {
++            if (saved?.text != null && sameLocation(prior.location, checkedLocation) && sameFile(saved.location, checkedLocation)) {
 +                prior.interrupted = false;
 +            }
 +        }
 +        publishDiagnostics(uri, settings, false);
          return;
      }
--    const version = document.version;
--    localDiagnosticsVersion.set(document.uri, version);
--    const diagnostics = await collectLocalDiagnostics(document, settings, trigger);
--    if (localDiagnosticsVersion.get(document.uri) !== version) {
--        return;
-+    if (trigger === 'change' && !settings.diagnosticsOnType) return;
+-    localDiagnostics.set(document.uri, diagnostics);
+-    publishDiagnostics(document.uri, settings);
 +    const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
 +    // A first save can receive settings before the open or edit. If its
 +    // binding was lost, only on-type mode can check the current editor text.
@@ -1256,7 +1258,10 @@ index 86541d9..8ff47f5 100644
 +    // A save-only refresh can compile an older revision than its quick checks.
 +    const checked = {
 +        ...check, ...diagnostics,
-+        interrupted: !sameLocation(checkedLocation, location)
++        // Compare a saved warning with the restored file. This value is
++        // never staged or supplied to either native tool.
++        displayText: checkedSave && !settings.diagnosticsOnType && diagnostics.compiler.length ? compilerText : null,
++        interrupted: check.interrupted || !sameLocation(checkedLocation, location)
 +    };
 +    localDiagnostics.set(uri, checked);
 +    const latest = documentSettings.get(uri);
@@ -1266,13 +1271,11 @@ index 86541d9..8ff47f5 100644
 +        // A hover during removal can leave a missing-path lookup cached or
 +        // pending. Keep the checked view only in its original project.
 +        publishDiagnostics(uri, settings, sameLocation(checkedLocation, location));
-     }
--    localDiagnostics.set(document.uri, diagnostics);
--    publishDiagnostics(document.uri, settings);
++    }
  }
  function mergeStringArrays(primary, secondary) {
      if (!secondary || secondary.length === 0) {
-@@ -321,51 +572,89 @@ function mergeStringArrays(primary, secondary) {
+@@ -321,51 +576,89 @@ function mergeStringArrays(primary, secondary) {
      }
      return merged;
  }
@@ -1398,7 +1401,7 @@ index 86541d9..8ff47f5 100644
  }
  function resolveQccIncludePaths(settings, baseDir) {
      const includePaths = settings.qcc?.includePaths ?? [];
-@@ -381,45 +670,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+@@ -381,45 +674,25 @@ function resolveQccIncludePaths(settings, baseDir) {
          }
      };
  }
@@ -1460,7 +1463,7 @@ index 86541d9..8ff47f5 100644
      try {
          await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
      }
-@@ -428,29 +697,21 @@ async function refreshBasiliskDocumentation(settings) {
+@@ -428,29 +701,21 @@ async function refreshBasiliskDocumentation(settings) {
          connection.console.warn(message);
      }
  }
@@ -1502,7 +1505,7 @@ index 86541d9..8ff47f5 100644
      const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
      const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
      if (!settings.enableDiagnostics) {
-@@ -458,7 +719,7 @@ async function checkQccAndLog(settings) {
+@@ -458,7 +723,7 @@ async function checkQccAndLog(settings) {
      }
      if (!qccAvailable) {
          connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
@@ -1511,7 +1514,7 @@ index 86541d9..8ff47f5 100644
      }
      else {
          const label = resolvedQccPath || settings.qccPath;
-@@ -467,25 +728,70 @@ async function checkQccAndLog(settings) {
+@@ -467,25 +732,70 @@ async function checkQccAndLog(settings) {
      return qccAvailable;
  }
  function getWorkspaceRootPath() {
@@ -1552,11 +1555,11 @@ index 86541d9..8ff47f5 100644
 +
 +function sameFile(left, right) {
 +    return left && right && left.target === right.target && left.directory === right.directory;
-+}
+ }
 +
 +function sameLocation(left, right) {
 +    return sameFile(left, right) && left.root === right.root && left.targetRoot === right.targetRoot;
- }
++}
 +
 +// Directory links follow the physical project. For a file link, both
 +// physical projects must be selected and each directory must allow forwarding.
@@ -1597,7 +1600,7 @@ index 86541d9..8ff47f5 100644
      if (!shouldEnable) {
          await stopClangd();
          return;
-@@ -493,125 +799,273 @@ async function ensureClangd(settings, qccAvailable) {
+@@ -493,125 +803,292 @@ async function ensureClangd(settings, qccAvailable) {
      if (!initializeParams) {
          return;
      }
@@ -1683,6 +1686,19 @@ index 86541d9..8ff47f5 100644
 -            const settings = await getDocumentSettings(uri);
 -            if (clangdDiagnosticsGeneration.get(uri) !== generation) {
 -                return;
+-            }
+-            let nextDiagnostics = [];
+-            if (settings.clangd.diagnosticsMode === 'none') {
+-                nextDiagnostics = [];
+-            }
+-            else if (settings.clangd.diagnosticsMode === 'filtered') {
+-                const document = documents.get(uri);
+-                nextDiagnostics = document
+-                    ? (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, document.getText())
+-                    : normalized;
+-            }
+-            else {
+-                nextDiagnostics = normalized;
 +        // Cache both views against this revision before configuration can
 +        // change. clangd may never send another report for an unchanged file.
 +        const text = current ? doc.getText() : snapshot.text;
@@ -1699,19 +1715,6 @@ index 86541d9..8ff47f5 100644
 +                warnedUnversioned = true;
 +                connection.console.warn('Save-only mode needs versioned diagnostics. Ignoring unversioned clangd reports.');
              }
--            let nextDiagnostics = [];
--            if (settings.clangd.diagnosticsMode === 'none') {
--                nextDiagnostics = [];
--            }
--            else if (settings.clangd.diagnosticsMode === 'filtered') {
--                const document = documents.get(uri);
--                nextDiagnostics = document
--                    ? (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, document.getText())
--                    : normalized;
--            }
--            else {
--                nextDiagnostics = normalized;
--            }
 -            clangdDiagnostics.set(uri, nextDiagnostics);
 -            if (settings.diagnosticsOnType) {
 -                publishDiagnostics(uri, settings);
@@ -1787,31 +1790,12 @@ index 86541d9..8ff47f5 100644
      clangdDiagnostics.clear();
 -    clangdDiagnosticsGeneration.clear();
 +    if (client) await client.stop();
- }
--function shouldProxyToClangd(settings) {
--    return (settings.clangd.enabled &&
--        settings.clangd.mode === 'proxy' &&
--        clangdClient !== null &&
--        clangdClient.isReady());
++}
 +// A settings notification invalidates the current permission immediately.
 +// Only a completed refresh can authorise replay, requests or further edits.
 +function clangdReady() {
 +    return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
- }
--async function collectLocalDiagnostics(document, settings, trigger) {
--    const diagnostics = [];
--    const runOnType = settings.diagnosticsOnType;
--    const runOnSave = settings.diagnosticsOnSave;
--    const runQuick = trigger === 'open' ||
--        (trigger === 'change' && runOnType) ||
--        (trigger === 'save' && runOnSave);
--    if (runQuick) {
--        diagnostics.push(...(0, diagnostics_1.quickValidate)(document.getText()));
--    }
--    const runQcc = settings.enableDiagnostics &&
--        ((trigger === 'change' && runOnType) ||
--            (trigger === 'save' && runOnSave) ||
--            (trigger === 'open' && runOnSave));
++}
 +function coversWorkspace(external) {
 +    const roots = nativeRoots();
 +    if (!roots.every(root => clangdRoots.has(root))) return false;
@@ -1833,7 +1817,12 @@ index 86541d9..8ff47f5 100644
 +        }
 +    }
 +    return true;
-+}
+ }
+-function shouldProxyToClangd(settings) {
+-    return (settings.clangd.enabled &&
+-        settings.clangd.mode === 'proxy' &&
+-        clangdClient !== null &&
+-        clangdClient.isReady());
 +
 +function shouldProxyToClangd(settings, uri = null, external) {
 +    const mode = settings.clangd.mode;
@@ -1842,7 +1831,21 @@ index 86541d9..8ff47f5 100644
 +    if (!uri) return coversWorkspace(external);
 +    const doc = documents.get(uri);
 +    return doc && syncedWithClangd(doc);
-+}
+ }
+-async function collectLocalDiagnostics(document, settings, trigger) {
+-    const diagnostics = [];
+-    const runOnType = settings.diagnosticsOnType;
+-    const runOnSave = settings.diagnosticsOnSave;
+-    const runQuick = trigger === 'open' ||
+-        (trigger === 'change' && runOnType) ||
+-        (trigger === 'save' && runOnSave);
+-    if (runQuick) {
+-        diagnostics.push(...(0, diagnostics_1.quickValidate)(document.getText()));
+-    }
+-    const runQcc = settings.enableDiagnostics &&
+-        ((trigger === 'change' && runOnType) ||
+-            (trigger === 'save' && runOnSave) ||
+-            (trigger === 'open' && runOnSave));
 +async function collectLocalDiagnostics(uri, text, compilerText, settings) {
 +    // The caller already filtered edits and saves. Opening or refreshing a
 +    // file must recheck the selected input under either diagnostic mode.
@@ -1898,7 +1901,10 @@ index 86541d9..8ff47f5 100644
 +
 +function currentBuffer(checked, document) {
 +    return checked?.generation === workspaceGeneration && checked.version === document?.version;
-+}
+ }
+-function publishDiagnostics(uri, settings) {
+-    const clangd = clangdDiagnostics.get(uri) || [];
+-    const local = localDiagnostics.get(uri) || [];
 +
 +function currentDisplay(checked, document) {
 +    if (!checked || checked.generation !== workspaceGeneration) return false;
@@ -1912,10 +1918,33 @@ index 86541d9..8ff47f5 100644
 +    const pending = pendingDiagnostics.get(document.uri);
 +    return pending?.checkedSave && pending.order > checked.order && pending.version === savedVersion &&
 +        sameLocation(pending.location, checked.location);
- }
--function publishDiagnostics(uri, settings) {
--    const clangd = clangdDiagnostics.get(uri) || [];
--    const local = localDiagnostics.get(uri) || [];
++}
++
++function compilerReportVisible(checked, document) {
++    if (!document) return false;
++    const location = toolPolicy.documentLocation(document.uri, nativeRoots());
++    if (checked.retargeted) {
++        checked.compiler = [];
++        return false;
++    }
++    if (!location) return checked.generation === workspaceGeneration;
++    if (!sameLocation(checked.location, location)) return false;
++
++    // A folder refresh can leave the same document open in the same
++    // project. Keep its current live result until the replacement arrives.
++    if (!checked.interrupted || currentBuffer(checked, document) ||
++        (checked.live && checked.version === document.version)) return true;
++
++    // A newer draft cannot establish what returned at this path. Resolve
++    // the interruption once to avoid reading the file on every edit.
++    checked.interrupted = false;
++    if (checked.displayText === null || checked.version !== savedVersions.get(document) ||
++        !toolPolicy.matchesDisk(location, checked.displayText)) {
++        checked.compiler = [];
++        return false;
++    }
++    return true;
++}
 +
 +function publishDiagnostics(uri, settings, includeClangd = true) {
 +    const document = documents.get(uri);
@@ -1939,22 +1968,15 @@ index 86541d9..8ff47f5 100644
 +    // Quick checks depend only on the captured text. A compiler result
 +    // belongs to the project that supplied its headers.
 +    const local = checked?.quick.slice() ?? [];
-+    if (checked?.compiler.length && settings.enableDiagnostics) {
-+        const location = toolPolicy.documentLocation(uri, nativeRoots());
-+        // During a gap, re-publishing the same warning must not depend on
-+        // whether the compiler or the failing preference request ended first.
-+        const sameBuffer = currentBuffer(checked, documents.get(uri));
-+        const eligible = location
-+            ? sameLocation(checked.location, location) && (!checked.interrupted || sameBuffer)
-+            : checked.generation === workspaceGeneration;
-+        if (eligible && !checked.retargeted && (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave))) {
-+            local.push(...checked.compiler);
-+        }
++    if (checked?.compiler.length && settings.enableDiagnostics &&
++        (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave)) &&
++        compilerReportVisible(checked, document)) {
++        local.push(...checked.compiler);
 +    }
      const merged = dedupeDiagnostics([...clangd, ...local]);
      const limited = merged.slice(0, settings.maxNumberOfProblems);
      connection.sendDiagnostics({ uri, diagnostics: limited });
-@@ -637,50 +1091,169 @@ function dedupeDiagnostics(diagnostics) {
+@@ -637,50 +1114,169 @@ function dedupeDiagnostics(diagnostics) {
      }
      return result;
  }
@@ -1977,10 +1999,11 @@ index 86541d9..8ff47f5 100644
 +    const saved = savedDocuments.get(documents.get(uri));
 +    if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
 +    // An out-of-project link and a missing file both have no admitted
-+    // location. Only an observed change of target retires a compiler report.
-+    if (!location) return;
++    // location. Distinguish a temporary loss from an observed change of target.
 +    for (const check of [localDiagnostics.get(uri), pendingDiagnostics.get(uri)]) {
-+        if (check?.location && !sameFile(check.location, location)) check.retargeted = true;
++        if (!check?.location) continue;
++        if (!location) check.interrupted = true;
++        else if (!sameFile(check.location, location)) check.retargeted = true;
      }
 -    clangdClient.notify('textDocument/didOpen', {
 -        textDocument: {
@@ -2142,12 +2165,11 @@ index 86541d9..8ff47f5 100644
 +    // Save-only edits do not schedule a new publication. Withdraw the old
 +    // native view now, without dropping the editor's quick syntax hints.
 +    const checked = localDiagnostics.get(uri);
-+    const retire = fileChanged && checked?.compiler.length;
-+    const moved = retire && !sameLocation(checked.location, toolPolicy.documentLocation(uri, nativeRoots()));
-+    // A hover returning to the same location can still display the
-+    // unchanged buffer's last result. Its saved text is never replayed.
-+    if (retire && (moved || !currentBuffer(checked, document))) checked.compiler = [];
-+    if (documents.get(uri) === document && (view?.visible || view?.savedView || moved)) {
++    const recheck = fileChanged && checked?.compiler.length;
++    if (recheck) checked.interrupted = true;
++    // Until a new report arrives only withdraw a visible native view
++    // or a result known to belong to another target.
++    if (documents.get(uri) === document && (view?.visible || view?.savedView || (recheck && checked.retargeted))) {
 +        publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
 +    }
 +    if (!clangdDocuments.delete(uri)) return;
@@ -2160,7 +2182,7 @@ index 86541d9..8ff47f5 100644
  }
  function getBasiliskCompletionItems(document, params) {
      if (!completionItems) {
-@@ -714,33 +1287,19 @@ function normalizeCompletionResult(result) {
+@@ -714,33 +1310,19 @@ function normalizeCompletionResult(result) {
      }
      return result;
  }
@@ -2206,7 +2228,7 @@ index 86541d9..8ff47f5 100644
      const seen = new Set();
      const merged = [];
      const pushItem = (item) => {
-@@ -752,7 +1311,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+@@ -752,7 +1334,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
          merged.push(item);
      };
      taggedClangd.forEach(pushItem);
@@ -2215,7 +2237,7 @@ index 86541d9..8ff47f5 100644
      return {
          isIncomplete: clangdList.isIncomplete ?? false,
          items: merged
-@@ -839,33 +1398,74 @@ function mergeHovers(primary, secondary) {
+@@ -839,33 +1421,74 @@ function mergeHovers(primary, secondary) {
      }
      return combined;
  }
@@ -2306,7 +2328,7 @@ index 86541d9..8ff47f5 100644
                  resolved = clangdResolved;
              }
          }
-@@ -890,20 +1490,20 @@ connection.onHover(async (params) => {
+@@ -890,20 +1513,20 @@ connection.onHover(async (params) => {
      if (!document) {
          return null;
      }
@@ -2338,7 +2360,7 @@ index 86541d9..8ff47f5 100644
  /**
   * Go to definition handler
   */
-@@ -912,25 +1512,15 @@ connection.onDefinition(async (params) => {
+@@ -912,25 +1535,15 @@ connection.onDefinition(async (params) => {
      if (!document) {
          return null;
      }
@@ -2369,7 +2391,7 @@ index 86541d9..8ff47f5 100644
      if (symbol) {
          return symbol.location;
      }
-@@ -945,24 +1535,15 @@ connection.onReferences(async (params) => {
+@@ -945,24 +1558,15 @@ connection.onReferences(async (params) => {
      if (!document) {
          return [];
      }
@@ -2401,7 +2423,7 @@ index 86541d9..8ff47f5 100644
      return references.map(range => ({
          uri: params.textDocument.uri,
          range
-@@ -972,43 +1553,38 @@ connection.onReferences(async (params) => {
+@@ -972,43 +1576,38 @@ connection.onReferences(async (params) => {
   * Document symbols handler
   */
  connection.onDocumentSymbol(async (params) => {
@@ -2467,7 +2489,7 @@ index 86541d9..8ff47f5 100644
  });
  /**
   * Semantic tokens handler
-@@ -1075,4 +1651,4 @@ connection.languages.semanticTokens.on((params) => {
+@@ -1075,4 +1674,4 @@ connection.languages.semanticTokens.on((params) => {
  documents.listen(connection);
  connection.listen();
  connection.console.log('Basilisk C Language Server started');
@@ -2475,7 +2497,7 @@ index 86541d9..8ff47f5 100644
 \ No newline at end of file
 +//# sourceMappingURL=server.js.map
 diff --git a/lsp/symbols.js b/lsp/symbols.js
-index 2cd42b0..78fe018 100644
+index 2cd42b05d8a94a266a033757413c906cfe7e9e15..78fe0186126b619702f0fdf279fe347651ad2c72 100644
 --- a/lsp/symbols.js
 +++ b/lsp/symbols.js
 @@ -79,6 +79,13 @@ class SymbolIndex {

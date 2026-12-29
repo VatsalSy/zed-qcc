@@ -480,17 +480,19 @@ async function validateTextDocument(document, trigger, refresh) {
     const prior = localDiagnostics.get(uri);
     const matches = check => check?.generation === generation && check.version === version && !check.retargeted &&
         (!checkedLocation || sameLocation(check.location, checkedLocation));
+    if (trigger === 'change' && (scope.failed || !settings.diagnosticsOnType)) {
+        // A change can be the first observation of a restored or retargeted
+        // file. In save-only mode neither tool necessarily sends a new report.
+        const stale = scope.failed && prior && !currentDisplay(prior, document);
+        if (stale) localDiagnostics.delete(uri);
+        if (stale || (prior?.compiler.length && (prior.retargeted || (prior.interrupted && checkedLocation)))) {
+            publishDiagnostics(uri, settings, !scope.failed);
+        }
+        return;
+    }
     if (scope.failed) {
         // A failed response cannot choose the edit policy or start a check.
         // A retry for the same saved input may still have a result in flight.
-        if (trigger === 'change') {
-            // Retire a superseded live result without starting any new check.
-            if (prior && !currentDisplay(prior, document)) {
-                localDiagnostics.delete(uri);
-                publishDiagnostics(uri, settings, false);
-            }
-            return;
-        }
         const fallback = { order, generation, version, location: checkedLocation };
         if (!matches(pending)) pendingDiagnostics.set(uri, fallback);
         if (!matches(prior)) {
@@ -499,14 +501,13 @@ async function validateTextDocument(document, trigger, refresh) {
         } else if (trigger === 'save') {
             // A dirty refresh may already have checked this exact revision.
             prior.checkedSave = true;
-            if (sameLocation(prior.location, checkedLocation) && sameFile(saved?.location, checkedLocation)) {
+            if (saved?.text != null && sameLocation(prior.location, checkedLocation) && sameFile(saved.location, checkedLocation)) {
                 prior.interrupted = false;
             }
         }
         publishDiagnostics(uri, settings, false);
         return;
     }
-    if (trigger === 'change' && !settings.diagnosticsOnType) return;
     const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
     // A first save can receive settings before the open or edit. If its
     // binding was lost, only on-type mode can check the current editor text.
@@ -545,7 +546,10 @@ async function validateTextDocument(document, trigger, refresh) {
     // A save-only refresh can compile an older revision than its quick checks.
     const checked = {
         ...check, ...diagnostics,
-        interrupted: !sameLocation(checkedLocation, location)
+        // Compare a saved warning with the restored file. This value is
+        // never staged or supplied to either native tool.
+        displayText: checkedSave && !settings.diagnosticsOnType && diagnostics.compiler.length ? compilerText : null,
+        interrupted: check.interrupted || !sameLocation(checkedLocation, location)
     };
     localDiagnostics.set(uri, checked);
     const latest = documentSettings.get(uri);
@@ -1032,6 +1036,32 @@ function currentDisplay(checked, document) {
         sameLocation(pending.location, checked.location);
 }
 
+function compilerReportVisible(checked, document) {
+    if (!document) return false;
+    const location = toolPolicy.documentLocation(document.uri, nativeRoots());
+    if (checked.retargeted) {
+        checked.compiler = [];
+        return false;
+    }
+    if (!location) return checked.generation === workspaceGeneration;
+    if (!sameLocation(checked.location, location)) return false;
+
+    // A folder refresh can leave the same document open in the same
+    // project. Keep its current live result until the replacement arrives.
+    if (!checked.interrupted || currentBuffer(checked, document) ||
+        (checked.live && checked.version === document.version)) return true;
+
+    // A newer draft cannot establish what returned at this path. Resolve
+    // the interruption once to avoid reading the file on every edit.
+    checked.interrupted = false;
+    if (checked.displayText === null || checked.version !== savedVersions.get(document) ||
+        !toolPolicy.matchesDisk(location, checked.displayText)) {
+        checked.compiler = [];
+        return false;
+    }
+    return true;
+}
+
 function publishDiagnostics(uri, settings, includeClangd = true) {
     const document = documents.get(uri);
     const scope = documentSettings.get(uri);
@@ -1054,17 +1084,10 @@ function publishDiagnostics(uri, settings, includeClangd = true) {
     // Quick checks depend only on the captured text. A compiler result
     // belongs to the project that supplied its headers.
     const local = checked?.quick.slice() ?? [];
-    if (checked?.compiler.length && settings.enableDiagnostics) {
-        const location = toolPolicy.documentLocation(uri, nativeRoots());
-        // During a gap, re-publishing the same warning must not depend on
-        // whether the compiler or the failing preference request ended first.
-        const sameBuffer = currentBuffer(checked, documents.get(uri));
-        const eligible = location
-            ? sameLocation(checked.location, location) && (!checked.interrupted || sameBuffer)
-            : checked.generation === workspaceGeneration;
-        if (eligible && !checked.retargeted && (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave))) {
-            local.push(...checked.compiler);
-        }
+    if (checked?.compiler.length && settings.enableDiagnostics &&
+        (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave)) &&
+        compilerReportVisible(checked, document)) {
+        local.push(...checked.compiler);
     }
     const merged = dedupeDiagnostics([...clangd, ...local]);
     const limited = merged.slice(0, settings.maxNumberOfProblems);
@@ -1107,10 +1130,11 @@ function observeFile(uri, location) {
     const saved = savedDocuments.get(documents.get(uri));
     if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
     // An out-of-project link and a missing file both have no admitted
-    // location. Only an observed change of target retires a compiler report.
-    if (!location) return;
+    // location. Distinguish a temporary loss from an observed change of target.
     for (const check of [localDiagnostics.get(uri), pendingDiagnostics.get(uri)]) {
-        if (check?.location && !sameFile(check.location, location)) check.retargeted = true;
+        if (!check?.location) continue;
+        if (!location) check.interrupted = true;
+        else if (!sameFile(check.location, location)) check.retargeted = true;
     }
 }
 
@@ -1242,12 +1266,11 @@ function forwardDidClose(document, fileChanged = false) {
     // Save-only edits do not schedule a new publication. Withdraw the old
     // native view now, without dropping the editor's quick syntax hints.
     const checked = localDiagnostics.get(uri);
-    const retire = fileChanged && checked?.compiler.length;
-    const moved = retire && !sameLocation(checked.location, toolPolicy.documentLocation(uri, nativeRoots()));
-    // A hover returning to the same location can still display the
-    // unchanged buffer's last result. Its saved text is never replayed.
-    if (retire && (moved || !currentBuffer(checked, document))) checked.compiler = [];
-    if (documents.get(uri) === document && (view?.visible || view?.savedView || moved)) {
+    const recheck = fileChanged && checked?.compiler.length;
+    if (recheck) checked.interrupted = true;
+    // Until a new report arrives only withdraw a visible native view
+    // or a result known to belong to another target.
+    if (documents.get(uri) === document && (view?.visible || view?.savedView || (recheck && checked.retargeted))) {
         publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
     }
     if (!clangdDocuments.delete(uri)) return;
