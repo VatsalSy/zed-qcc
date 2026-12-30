@@ -1,0 +1,2684 @@
+diff --git a/lsp/basiliskDetect.js b/lsp/basiliskDetect.js
+index eb7f80e5a0a367fdcaee57266d8df172e265e6ff..ce93df9e667f21f2a7994d97852db2fcdf456eb2 100644
+--- a/lsp/basiliskDetect.js
++++ b/lsp/basiliskDetect.js
+@@ -15,7 +15,10 @@ const BASILISK_TOKENS = [
+     ...basiliskLanguage_1.CONSTANTS,
+     ...basiliskLanguage_1.LOOP_VARIABLES
+ ];
+-const BASILISK_TOKEN_REGEX = new RegExp(`\\b(${BASILISK_TOKENS.join('|')})\\b`);
++function escapeRegexToken(value) {
++    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++}
++const BASILISK_TOKEN_REGEX = new RegExp(`\\b(${BASILISK_TOKENS.map(escapeRegexToken).join('|')})\\b`);
+ const BASILISK_INCLUDE_REGEX = /#\s*include\s*[<"](?:grid\/|navier-stokes\/|two-phase|two-phase-generic|vof|run|events|common|utils|embed|curvature|fractions|conservation|view|output|draw)\.h/;
+ const NOISE_PATTERNS = [
+     /unknown type name/i,
+@@ -58,4 +61,4 @@ function filterClangdDiagnostics(diagnostics, text) {
+         return !NOISE_PATTERNS.some((pattern) => pattern.test(diagnostic.message));
+     });
+ }
+-//# sourceMappingURL=basiliskDetect.js.map
+\ No newline at end of file
++//# sourceMappingURL=basiliskDetect.js.map
+diff --git a/lsp/basiliskDocs.js b/lsp/basiliskDocs.js
+index 356f969546b1c20b35e2b15d1bb757d5e13809f7..8098f3d08165fbda01362b3f1c3cbd08bb3065c7 100644
+--- a/lsp/basiliskDocs.js
++++ b/lsp/basiliskDocs.js
+@@ -56,6 +56,7 @@ const MAX_LOOKAHEAD_LINES = 40;
+ let docRootKey = null;
+ let docIndex = new Map();
+ let loading = null;
++let loadGeneration = 0;
+ /**
+  * Ensures documentation is indexed for the given roots.
+  *
+@@ -66,6 +67,7 @@ let loading = null;
+ async function ensureBasiliskDocs(roots) {
+     const docRoots = resolveDocRoots(roots);
+     if (docRoots.length === 0) {
++        loadGeneration++;
+         docRootKey = null;
+         docIndex = new Map();
+         return;
+@@ -80,10 +82,14 @@ async function ensureBasiliskDocs(roots) {
+             await existing;
+             continue;
+         }
++        const generation = ++loadGeneration;
+         loading = (async () => {
+             const roots = docRoots;
+             const key = nextKey;
+             const nextIndex = await buildDocIndex(roots);
++            if (generation !== loadGeneration) {
++                return;
++            }
+             docIndex = nextIndex;
+             docRootKey = key;
+         })();
+@@ -346,6 +352,11 @@ function parseGlobalsFromFile(content, filePath) {
+         const parts = splitTopLevelCommas(declarations);
+         const docComment = findDocCommentAbove(lines, i);
+         for (const part of parts) {
++            const parenIndex = part.indexOf('(');
++            const equalsIndex = part.indexOf('=');
++            if (parenIndex !== -1 && (equalsIndex === -1 || parenIndex < equalsIndex)) {
++                continue;
++            }
+             const parsed = parseDeclaration(part);
+             if (!parsed) {
+                 continue;
+@@ -604,4 +615,4 @@ function headingToDescription(line) {
+ function escapeRegExp(value) {
+     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ }
+-//# sourceMappingURL=basiliskDocs.js.map
+\ No newline at end of file
++//# sourceMappingURL=basiliskDocs.js.map
+diff --git a/lsp/basiliskLanguage.js b/lsp/basiliskLanguage.js
+index 9668d3b8171e7d254967c19aae291a27111fd72a..30c12120e84a9fe6c2d732bc96bfe9f0cf21089e 100644
+--- a/lsp/basiliskLanguage.js
++++ b/lsp/basiliskLanguage.js
+@@ -809,7 +809,11 @@ function createCompletionItems() {
+         insertTextFormat: vscode_languageserver_1.InsertTextFormat.Snippet
+     });
+     // Functions
++    const snippetOverrides = new Set(['adapt_wavelet']);
+     for (const func of exports.BUILTIN_FUNCTIONS) {
++        if (snippetOverrides.has(func)) {
++            continue;
++        }
+         const doc = exports.DOCUMENTATION[func];
+         items.push({
+             label: func,
+@@ -986,4 +990,4 @@ function getKeywordCategory(word) {
+     }
+     return undefined;
+ }
+-//# sourceMappingURL=basiliskLanguage.js.map
+\ No newline at end of file
++//# sourceMappingURL=basiliskLanguage.js.map
+diff --git a/lsp/clangdClient.js b/lsp/clangdClient.js
+index 49c6b082635c6d03133eb4b17dc2898fae5d3757..00b1cff7eb753a63e2fbe89966696a37a44ab281 100644
+--- a/lsp/clangdClient.js
++++ b/lsp/clangdClient.js
+@@ -16,10 +16,11 @@ class ClangdClient {
+     nextId = 1;
+     pending = new Map();
+     ready = false;
++    supportsCompletionResolve = false;
+     readyPromise = null;
+-    queuedNotifications = [];
+     onDiagnosticsCallback = null;
+     onLogCallback = null;
++    onDisconnectCallback = null;
+     constructor(config, logger) {
+         this.config = config;
+         this.logger = logger;
+@@ -30,6 +31,9 @@ class ClangdClient {
+     onLog(callback) {
+         this.onLogCallback = callback;
+     }
++    onDisconnect(callback) {
++        this.onDisconnectCallback = callback;
++    }
+     isReady() {
+         return this.ready;
+     }
+@@ -53,13 +57,25 @@ class ClangdClient {
+                 this.onLogCallback(message);
+             }
+         });
+-        this.process.on('exit', (code, signal) => {
++        const child = this.process;
++        const disconnected = error => {
++            if (this.process !== child) return;
+             this.ready = false;
+             this.process = null;
+-            for (const pending of this.pending.values()) {
+-                pending.reject(new Error('clangd exited'));
+-            }
++            for (const pending of this.pending.values()) pending.reject(error);
+             this.pending.clear();
++            this.onDisconnectCallback?.();
++        };
++        child.on('error', error => {
++            this.logger.warn(`clangd process error: ${error.message}`);
++            disconnected(error);
++        });
++        child.stdin.on('error', error => {
++            if (this.process === child && child.exitCode === null) child.kill();
++            disconnected(error);
++        });
++        child.on('exit', (code, signal) => {
++            disconnected(new Error('clangd exited'));
+             const reason = signal ? `signal ${signal}` : `code ${code}`;
+             this.logger.warn(`clangd exited (${reason})`);
+         });
+@@ -71,18 +87,29 @@ class ClangdClient {
+         if (!this.process) {
+             return;
+         }
++        const child = this.process;
++        let timer;
+         try {
+-            await this.request('shutdown', undefined);
++            await Promise.race([
++                this.request('shutdown', undefined),
++                new Promise(resolve => { timer = setTimeout(resolve, 2000); })
++            ]);
+         }
+         catch {
+-            // Ignore shutdown errors.
++            // The process may already have exited.
++        }
++        finally {
++            clearTimeout(timer);
+         }
++        if (this.process !== child) return;
+         this.notify('exit', undefined);
+-        this.process.kill();
++        child.kill();
+         this.process = null;
+         this.ready = false;
++        for (const pending of this.pending.values()) {
++            pending.reject(new Error('clangd stopped'));
++        }
+         this.pending.clear();
+-        this.queuedNotifications = [];
+     }
+     async request(method, params) {
+         return this.requestInternal(method, params, false);
+@@ -117,7 +144,6 @@ class ClangdClient {
+             params
+         };
+         if (!this.ready) {
+-            this.queuedNotifications.push(message);
+             return;
+         }
+         this.send(message);
+@@ -130,31 +156,31 @@ class ClangdClient {
+             processId: process.pid,
+             rootUri: this.config.rootUri,
+             workspaceFolders: this.config.workspaceFolders || undefined,
+-            capabilities: initParams.capabilities,
++            // This client, independently of the editor, matches diagnostics by revision.
++            capabilities: {
++                ...initParams.capabilities,
++                textDocument: {
++                    ...initParams.capabilities?.textDocument,
++                    publishDiagnostics: {
++                        ...initParams.capabilities?.textDocument?.publishDiagnostics,
++                        versionSupport: true
++                    }
++                }
++            },
+             initializationOptions
+         };
+         const result = await this.requestInternal('initialize', params, true).catch((error) => {
+             this.logger.error(`clangd initialize failed: ${error.message}`);
+             throw error;
+         });
++        this.supportsCompletionResolve = result?.capabilities?.completionProvider?.resolveProvider === true;
+         this.ready = true;
+         this.notify('initialized', {});
+-        this.flushNotifications();
+         const initResult = result;
+         if (initResult && initResult.serverInfo?.name) {
+             this.logger.info(`clangd initialized (${initResult.serverInfo.name})`);
+         }
+     }
+-    flushNotifications() {
+-        if (!this.ready || !this.process) {
+-            return;
+-        }
+-        const queued = [...this.queuedNotifications];
+-        this.queuedNotifications = [];
+-        for (const notification of queued) {
+-            this.send(notification);
+-        }
+-    }
+     handleData(chunk) {
+         this.buffer = Buffer.concat([this.buffer, chunk]);
+         while (true) {
+@@ -211,7 +237,7 @@ class ClangdClient {
+             case 'textDocument/publishDiagnostics': {
+                 const params = notification.params;
+                 if (params && this.onDiagnosticsCallback) {
+-                    this.onDiagnosticsCallback(params.uri, params.diagnostics || []);
++                    this.onDiagnosticsCallback(params.uri, params.diagnostics || [], params.version);
+                 }
+                 break;
+             }
+@@ -267,4 +293,4 @@ class ClangdClient {
+     }
+ }
+ exports.ClangdClient = ClangdClient;
+-//# sourceMappingURL=clangdClient.js.map
+\ No newline at end of file
++//# sourceMappingURL=clangdClient.js.map
+diff --git a/lsp/clangdConfig.js b/lsp/clangdConfig.js
+index a65850a6e6abb1ca097f2d12cc25895c24812a43..0d4882c6e1a755650d40dc341c164133dc09cabf 100644
+--- a/lsp/clangdConfig.js
++++ b/lsp/clangdConfig.js
+@@ -79,9 +79,13 @@ function resolveBasiliskRoot(settings, rootPath) {
+     if (envPath) {
+         return resolvePathSetting(envPath, rootPath);
+     }
+-    const qccResolved = (0, pathUtils_1.resolveExecutableOnPath)(settings.qccPath) || (0, pathUtils_1.resolveExecutableOnPath)('qcc');
++    const qccResolved = (0, pathUtils_1.resolveExecutableOnPath)(settings.qccPath ?? 'qcc');
+     if (qccResolved) {
+-        return path.dirname(qccResolved);
++        const qccDir = path.dirname(qccResolved);
++        if (path.basename(qccDir).toLowerCase() === 'bin') {
++            return path.dirname(qccDir);
++        }
++        return qccDir;
+     }
+     return null;
+ }
+@@ -123,4 +127,4 @@ function mergeFlags(primary, secondary) {
+     }
+     return merged;
+ }
+-//# sourceMappingURL=clangdConfig.js.map
+\ No newline at end of file
++//# sourceMappingURL=clangdConfig.js.map
+diff --git a/lsp/diagnostics.js b/lsp/diagnostics.js
+index d41a2c966c7d455dbe6b20b90aed7a5c6e2d9549..a9cf7c8308eff1c8dcf411d68cc013afaedfea24 100644
+--- a/lsp/diagnostics.js
++++ b/lsp/diagnostics.js
+@@ -51,6 +51,7 @@ const path = __importStar(require("path"));
+ const fs = __importStar(require("fs"));
+ const os = __importStar(require("os"));
+ const vscode_languageserver_1 = require("vscode-languageserver");
++const vscode_uri_1 = require("vscode-uri");
+ const projectConfig_1 = require("./projectConfig");
+ const pathUtils_1 = require("./pathUtils");
+ exports.defaultSettings = {
+@@ -138,18 +139,15 @@ function toSeverity(severity) {
+     }
+ }
+ function resolveQccCandidates(settings) {
+-    const candidates = [];
+-    if (settings.qccPath) {
+-        candidates.push(settings.qccPath);
++    // Only the default lookup may fall back to another installation.
++    if (settings.qccPath !== undefined && settings.qccPath !== 'qcc') {
++        return settings.qccPath && path.isAbsolute(settings.qccPath) ? [settings.qccPath] : [];
+     }
++    const candidates = ['qcc'];
+     const basiliskRoots = [];
+     if (settings.basiliskPath) {
+         basiliskRoots.push(settings.basiliskPath);
+     }
+-    const envBasilisk = process.env.BASILISK;
+-    if (envBasilisk && envBasilisk !== settings.basiliskPath) {
+-        basiliskRoots.push(envBasilisk);
+-    }
+     for (const root of basiliskRoots) {
+         candidates.push(path.join(root, 'qcc'));
+         candidates.push(path.join(root, 'bin', 'qcc'));
+@@ -167,6 +165,18 @@ function resolveQccPath(settings) {
+     }
+     return null;
+ }
++function uriToFsPath(documentUri) {
++    try {
++        const parsed = vscode_uri_1.URI.parse(documentUri);
++        if (parsed.scheme === 'file') {
++            return parsed.fsPath;
++        }
++    }
++    catch {
++        // Fall through to raw input for non-standard URI formats.
++    }
++    return documentUri;
++}
+ /**
+  * Create a Diagnostic from parsed error
+  */
+@@ -182,6 +192,35 @@ function createDiagnostic(parsed) {
+         message: parsed.message
+     };
+ }
++// LSP exit can terminate Node before a pending diagnostic reaches finally.
++// Track only private directories created here, never scan the temp root.
++const activeChecks = new Map();
++function cleanupCheck(dir, logger) {
++    activeChecks.delete(dir);
++    try {
++        fs.rmSync(dir, { recursive: true, force: true });
++    }
++    catch (error) {
++        logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
++    }
++}
++process.once('exit', () => {
++    for (const [dir, child] of activeChecks) {
++        if (child.pid && child.exitCode === null && child.signalCode === null) {
++            try { child.kill('SIGKILL'); } catch { /* The compiler may have exited. */ }
++        }
++        cleanupCheck(dir);
++    }
++});
++
++function missingCompiler(program) {
++    return {
++        range: vscode_languageserver_1.Range.create(0, 0, 0, 1),
++        severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
++        source: 'basilisk-lsp',
++        message: `qcc compiler not found at '${program}'. Set BASILISK_QCC_PATH in the Zed process environment.`
++    };
++}
+ /**
+  * Run qcc to check for syntax errors
+  */
+@@ -190,25 +229,20 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+         return [];
+     }
+     const diagnostics = [];
+-    const resolvedQccPath = resolveQccPath(settings) || settings.qccPath;
+-    let tempFile = null;
+-    const originalPath = documentUri.startsWith('file://')
+-        ? documentUri.replace('file://', '')
+-        : documentUri;
++    const resolvedQccPath = resolveQccPath(settings);
++    if (!resolvedQccPath) return settings.qccPath ? [missingCompiler(settings.qccPath)] : [];
++    let tempDir = null;
++    const originalPath = uriToFsPath(documentUri);
+     const originalDir = path.dirname(originalPath);
+-    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir);
++    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir, settings.workspaceRoot);
+     try {
+-        // Create a temporary file with the content
+-        const tempRoot = os.tmpdir();
+-        const fileName = path.basename(documentUri);
+-        tempFile = path.join(tempRoot, `basilisk_${Date.now()}_${fileName}`);
+-        // Ensure the temp file has .c extension for qcc
+-        if (!tempFile.endsWith('.c')) {
+-            tempFile += '.c';
+-        }
+-        fs.writeFileSync(tempFile, content);
+-        const tempDir = path.dirname(tempFile);
+-        const tempBase = path.basename(tempFile);
++        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basilisk-qcc-'));
++        // Reuse the private directory's unique suffix so a quoted project
++        // include such as "input.c" cannot select the translation unit itself.
++        const tempBase = path.basename(tempDir).replaceAll('-', '_') + '.c';
++        const tempFile = path.join(tempDir, tempBase);
++        const physicalFile = path.join(fs.realpathSync(tempDir), tempBase);
++        fs.writeFileSync(tempFile, content, { flag: 'wx', mode: 0o600 });
+         // Build qcc command. Use the basename and run from the temp directory so
+         // qcc can generate its intermediate -cpp.c file alongside the input.
+         const args = [
+@@ -231,7 +265,9 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+                 continue;
+             }
+             seen.add(includeDir);
+-            args.push('-I', includeDir);
++            // qcc resolves quoted includes before invoking the C compiler.
++            // Its own search recognises the directory attached to -I.
++            args.push('-I' + includeDir);
+         }
+         args.push(tempBase);
+         // Set up environment
+@@ -242,19 +278,16 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+         // Run qcc
+         const result = await runCommand(resolvedQccPath, args, {
+             env,
+-            cwd: tempDir
++            cwd: tempDir,
++            onSpawn: child => activeChecks.set(tempDir, child)
+         });
+         // Parse output
+         const allOutput = result.stderr + result.stdout;
+         const parsedDiagnostics = parseGccOutput(allOutput);
+-        // Filter diagnostics to only include those for our file
+-        const baseFileName = path.basename(tempFile);
++        // Compiler output uses paths relative to its staging directory.
+         for (const parsed of parsedDiagnostics) {
+-            // Match if the file is our temp file or the original file
+-            const parsedBase = path.basename(parsed.file);
+-            if (parsedBase === baseFileName ||
+-                parsedBase === path.basename(documentUri) ||
+-                parsed.file.includes(baseFileName)) {
++            const source = path.resolve(tempDir, parsed.file);
++            if (source === tempFile || source === physicalFile || source === originalPath) {
+                 const diagnostic = createDiagnostic(parsed);
+                 diagnostics.push(diagnostic);
+                 if (diagnostics.length >= settings.maxNumberOfProblems) {
+@@ -266,13 +299,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+     catch (error) {
+         // If qcc is not found or fails, add a diagnostic
+         const err = error;
+-        if (err.message.includes('ENOENT') || err.message.includes('not found')) {
+-            diagnostics.push({
+-                range: vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(0, 0), vscode_languageserver_1.Position.create(0, 1)),
+-                severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
+-                source: 'basilisk-lsp',
+-                message: `qcc compiler not found at '${resolvedQccPath}'. Set basilisk.qccPath in settings.`
+-            });
++        if (err.code === 'ENOENT' && err.path === resolvedQccPath) {
++            diagnostics.push(missingCompiler(resolvedQccPath));
+         }
+         else if (logger) {
+             const message = err?.message ? err.message : String(error);
+@@ -280,15 +308,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
+         }
+     }
+     finally {
+-        // Clean up temp file
+-        if (tempFile && fs.existsSync(tempFile)) {
+-            try {
+-                fs.unlinkSync(tempFile);
+-            }
+-            catch {
+-                // Ignore cleanup errors
+-            }
+-        }
++        if (tempDir) cleanupCheck(tempDir, logger);
+     }
+     return diagnostics;
+ }
+@@ -307,11 +327,16 @@ function runCommand(command, args, options) {
+             reject(error);
+             return;
+         }
++        options.onSpawn?.(process);
+         let stdout = '';
+         let stderr = '';
+         const timer = setTimeout(() => {
+-            process.kill();
++            // A compiler helper can keep the pipes open after qcc exits.
+             reject(new Error(`Command timed out after ${timeout}ms`));
++            process.stdout?.destroy();
++            process.stderr?.destroy();
++            process.stdin?.destroy();
++            if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL');
+         }, timeout);
+         process.stdout?.on('data', (data) => {
+             stdout += data.toString();
+@@ -423,4 +448,4 @@ async function getQccVersion(qccPath) {
+         return null;
+     }
+ }
+-//# sourceMappingURL=diagnostics.js.map
+\ No newline at end of file
++//# sourceMappingURL=diagnostics.js.map
+diff --git a/lsp/pathUtils.js b/lsp/pathUtils.js
+index 1102606bbead4021ff6fdcc15c4100d36ea50eac..6cdb100f3ecc930f61932c654d067f9adb985be6 100644
+--- a/lsp/pathUtils.js
++++ b/lsp/pathUtils.js
+@@ -65,7 +65,7 @@ function resolveExecutableOnPath(command) {
+     const isWindows = process.platform === 'win32';
+     const expanded = expandTilde(command);
+     if (path.isAbsolute(expanded)) {
+-        if (!fs.existsSync(expanded)) {
++        if (!fs.existsSync(expanded) || !fs.statSync(expanded).isFile()) {
+             return null;
+         }
+         if (isWindows) {
+@@ -80,7 +80,7 @@ function resolveExecutableOnPath(command) {
+         }
+     }
+     const pathEnv = process.env.PATH || '';
+-    const pathDirs = pathEnv.split(path.delimiter).filter(Boolean);
++    const pathDirs = pathEnv.split(path.delimiter).filter(dir => path.isAbsolute(dir));
+     const hasExt = path.extname(expanded).length > 0;
+     const extensions = isWindows
+         ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';')
+@@ -89,6 +89,9 @@ function resolveExecutableOnPath(command) {
+         if (hasExt) {
+             const fullPath = path.join(dir, expanded);
+             if (fs.existsSync(fullPath)) {
++                if (!fs.statSync(fullPath).isFile()) {
++                    continue;
++                }
+                 if (isWindows) {
+                     return fullPath;
+                 }
+@@ -108,6 +111,9 @@ function resolveExecutableOnPath(command) {
+             if (!fs.existsSync(fullPath)) {
+                 continue;
+             }
++            if (!fs.statSync(fullPath).isFile()) {
++                continue;
++            }
+             if (isWindows) {
+                 return fullPath;
+             }
+@@ -122,4 +128,4 @@ function resolveExecutableOnPath(command) {
+     }
+     return null;
+ }
+-//# sourceMappingURL=pathUtils.js.map
+\ No newline at end of file
++//# sourceMappingURL=pathUtils.js.map
+diff --git a/lsp/projectConfig.js b/lsp/projectConfig.js
+index 8d9b380b01690c53d92c82a2b08e62b07ddaa1c9..5e9e500c61058e64a39fa6196bfb923d500cb620 100644
+--- a/lsp/projectConfig.js
++++ b/lsp/projectConfig.js
+@@ -38,7 +38,7 @@ var __importStar = (this && this.__importStar) || (function () {
+     };
+ })();
+ Object.defineProperty(exports, "__esModule", { value: true });
+-exports.findRepoRoot = findRepoRoot;
++const { contains } = require('./local-policy');
+ exports.findSrcLocalDir = findSrcLocalDir;
+ exports.loadProjectConfig = loadProjectConfig;
+ exports.loadProjectConfigFromFile = loadProjectConfigFromFile;
+@@ -72,78 +72,41 @@ function resolveConfigPath(inputPath) {
+     }
+     return path.resolve(process.cwd(), expanded);
+ }
+-function isDirectory(dirPath) {
+-    try {
+-        return fs.statSync(dirPath).isDirectory();
+-    }
+-    catch {
+-        return false;
+-    }
+-}
+-/**
+- * Finds the repository root by searching upward for .git directory.
+- *
+- * @param startDir - Directory to start searching from
+- * @returns Path to repository root, or null if not found
+- */
+-function findRepoRoot(startDir) {
+-    let current = startDir;
+-    while (true) {
+-        const gitPath = path.join(current, '.git');
+-        if (fs.existsSync(gitPath)) {
+-            return current;
+-        }
+-        const parent = path.dirname(current);
+-        if (parent === current) {
+-            break;
+-        }
+-        current = parent;
+-    }
+-    return null;
+-}
+ /**
+  * Finds the src-local directory by searching upward from startDir to repo root.
+  *
+  * @param startDir - Directory to start searching from
+  * @returns Path to src-local directory, or null if not found
+  */
+-function findSrcLocalDir(startDir) {
+-    const repoRoot = findRepoRoot(startDir);
+-    let current = startDir;
+-    while (true) {
+-        const candidate = path.join(current, 'src-local');
+-        if (isDirectory(candidate)) {
+-            return candidate;
+-        }
+-        if (repoRoot && current === repoRoot) {
+-            break;
+-        }
+-        const parent = path.dirname(current);
+-        if (parent === current) {
+-            break;
+-        }
+-        current = parent;
+-    }
+-    return null;
++function findSrcLocalDir(startDir, root) {
++    return findLocalEntry(startDir, 'src-local', root, true)?.target ?? null;
+ }
+-function findConfigPath(startDir, fileName) {
+-    const repoRoot = findRepoRoot(startDir);
+-    let current = startDir;
+-    while (true) {
+-        const candidate = path.join(current, fileName);
+-        if (fs.existsSync(candidate)) {
+-            return candidate;
+-        }
+-        if (repoRoot && current === repoRoot) {
+-            break;
+-        }
+-        const parent = path.dirname(current);
+-        if (parent === current) {
+-            break;
++function findLocalEntry(startDir, name, root, directory) {
++    if (!root) return null;
++    try {
++        let current = fs.realpathSync(startDir);
++        while (true) {
++            if (!contains(root, current)) return null;
++            const candidate = path.join(current, name);
++            if (fs.existsSync(candidate)) {
++                const target = fs.realpathSync(candidate);
++                if (contains(root, target)) {
++                    const stat = fs.statSync(target);
++                    if (directory ? stat.isDirectory() : stat.isFile()) return { target, baseDir: current };
++                } else if (directory) {
++                    return null;
++                }
++                // An excluded configuration cannot mask a parent's opt-out.
++                // Continue only as far as the normal discovery boundary.
++            }
++            if (current === root || fs.existsSync(path.join(current, '.git'))) return null;
++            const parent = path.dirname(current);
++            if (parent === current) return null;
++            current = parent;
+         }
+-        current = parent;
++    } catch {
++        return null;
+     }
+-    return null;
+ }
+ /**
+  * Loads project configuration by searching upward from startDir.
+@@ -152,18 +115,18 @@ function findConfigPath(startDir, fileName) {
+  * @param fileName - Config file name (default: .comphy-basilisk)
+  * @returns Result with path, config object, and optional error
+  */
+-function loadProjectConfig(startDir, fileName = '.comphy-basilisk') {
+-    const configPath = findConfigPath(startDir, fileName);
+-    if (!configPath) {
++function loadProjectConfig(startDir, fileName = '.comphy-basilisk', root) {
++    const entry = findLocalEntry(startDir, fileName, root, false);
++    if (!entry) {
+         return { path: null, config: null };
+     }
++    const { target: configPath, baseDir } = entry;
+     try {
+         const raw = fs.readFileSync(configPath, 'utf8').trim();
+         if (!raw) {
+             return { path: configPath, config: null };
+         }
+         const parsed = JSON.parse(raw);
+-        const baseDir = path.dirname(configPath);
+         const resolved = resolveProjectConfig(parsed, baseDir);
+         return { path: configPath, config: resolved };
+     }
+diff --git a/lsp/server.js b/lsp/server.js
+index 86541d9b010c16c1285bc4d56b1d4709e25092f9..396803cbb5614417ab4732e29d6bd6eb7d08cb45 100644
+--- a/lsp/server.js
++++ b/lsp/server.js
+@@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
+ const clangdConfig_1 = require("./clangdConfig");
+ const basiliskDetect_1 = require("./basiliskDetect");
+ const projectConfig_1 = require("./projectConfig");
++const { resolveExecutableOnPath } = require("./pathUtils");
++const { createPolicy, filePath: localFilePath, openDocument, DiagnosticCache } = require("./local-policy");
++const toolPolicy = createPolicy(process.env, observeFile);
+ // Create connection and document manager
+ const connection = (0, node_1.createConnection)(node_1.ProposedFeatures.all);
+ const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.TextDocument);
+@@ -59,17 +62,42 @@ const documents = new node_1.TextDocuments(vscode_languageserver_textdocument_1.
+ const symbolIndex = new symbols_1.SymbolIndex();
+ // Settings
+ let globalSettings = diagnostics_1.defaultSettings;
++// Keep the raw client preferences separate from paths resolved for a specific root.
++// A client that advertises configuration must answer successfully
++// before any native tool can start. An empty successful reply is valid.
++let clientSettings;
++let globalSettingsReady = Promise.resolve();
+ const documentSettings = new Map();
+ // Workspace info
+-let workspaceRootUri = null;
+-let workspaceFolders = null;
++let workspaceFolders = [];
++let workspaceGeneration = 0;
++// A refresh can still be starting native tools after local checks finish.
++let activeRefresh;
++let clangdRequest = 0;
++const completionContexts = new Map();
++let nextCompletionId = 0;
+ // clangd integration
+ let clangdClient = null;
++let clangdRoots = new Map();
++const clangdDocuments = new Map();
++// The same native process can receive several opens for one editor URI.
++const nativeVersions = new Map();
++// Keep the client's veto across tab closes until a current reply for
++// an identifiable file replaces it.
++const scopedOptOuts = new Set();
++let clangdGeneration = -1;
++const restartReports = new Map();
++const projectAccess = new Map();
+ let clangdConfigKey = null;
+ const clangdDiagnostics = new Map();
++// Saved text belongs to the open document, independently of clangd's lifetime.
++const savedDocuments = new WeakMap();
++// A removed binding cannot supply compiler input. Its version can still
++// identify the most recent save for hints already waiting for settings.
++const savedVersions = new WeakMap();
+ const localDiagnostics = new Map();
+-const clangdDiagnosticsGeneration = new Map();
+-const localDiagnosticsVersion = new Map();
++const pendingDiagnostics = new Map();
++let nextValidation = 0;
+ // Initialize params cache
+ let initializeParams = null;
+ // Capability flags
+@@ -112,14 +140,15 @@ const legend = {
+  */
+ connection.onInitialize((params) => {
+     initializeParams = params;
+-    workspaceRootUri = params.rootUri ?? null;
+-    workspaceFolders = params.workspaceFolders ?? null;
++    // A live folder list, even an empty one, supersedes the legacy root.
++    // Keep a single membership list when legacy clients later send changes.
++    workspaceFolders = params.workspaceFolders ?? (params.rootUri
++        ? [{ uri: params.rootUri, name: path.basename(localFilePath(params.rootUri) || '') }] : []);
+     const capabilities = params.capabilities;
+     hasConfigurationCapability = !!(capabilities.workspace && !!capabilities.workspace.configuration);
+     hasWorkspaceFolderCapability = !!(capabilities.workspace && !!capabilities.workspace.workspaceFolders);
+-    const initOptions = params.initializationOptions;
+-    const initClangdMode = initOptions?.basilisk?.clangd?.mode;
+-    const disableCoreProviders = initClangdMode === 'augment';
++    // Capabilities are static, but native access can change with the workspace.
++    // Keep the bundled providers available whenever clangd cannot handle a request.
+     const result = {
+         capabilities: {
+             textDocumentSync: {
+@@ -135,20 +164,15 @@ connection.onInitialize((params) => {
+             // Hover
+             hoverProvider: true,
+             // Go to definition
+-            definitionProvider: !disableCoreProviders,
++            definitionProvider: true,
+             // Find references
+-            referencesProvider: !disableCoreProviders,
++            referencesProvider: true,
+             // Document symbols
+-            documentSymbolProvider: !disableCoreProviders,
++            documentSymbolProvider: true,
+             // Workspace symbols
+-            workspaceSymbolProvider: !disableCoreProviders,
++            workspaceSymbolProvider: true,
+             // Semantic tokens
+-            semanticTokensProvider: disableCoreProviders
+-                ? undefined
+-                : {
+-                    legend,
+-                    full: true
+-                }
++            semanticTokensProvider: { legend, full: true }
+         }
+     };
+     if (hasWorkspaceFolderCapability) {
+@@ -164,121 +188,235 @@ connection.onInitialize((params) => {
+  * Server initialized
+  */
+ connection.onInitialized(async () => {
++    if (hasWorkspaceFolderCapability) {
++        connection.workspace.onDidChangeWorkspaceFolders(event => {
++            const removed = new Set(event.removed.map(folderKey));
++            workspaceFolders = workspaceFolders.filter(folder => !removed.has(folderKey(folder))).concat(event.added);
++            void runRefresh(refreshWorkspace).catch(error => {
++                connection.console.error(`Failed to refresh language tools: ${error.message}`);
++            });
++        });
++    }
++
+     if (hasConfigurationCapability) {
+         connection.client.register(node_1.DidChangeConfigurationNotification.type, undefined);
+     }
+-    await refreshGlobalSettings();
+-    await refreshBasiliskDocumentation(globalSettings);
+-    const qccAvailable = await checkQccAndLog(globalSettings);
+-    try {
+-        await ensureClangd(globalSettings, qccAvailable);
+-    }
+-    catch (error) {
+-        if (!qccAvailable) {
+-            const message = `clangd error: ${error.message}`;
+-            connection.console.error(message);
+-            void connection.window.showErrorMessage(message);
+-        }
+-    }
++    await refreshTools(invalidateSettings(), true, false);
+ });
+-/**
+- * Configuration change handler
+- */
+-connection.onDidChangeConfiguration(async (change) => {
+-    if (hasConfigurationCapability) {
+-        documentSettings.clear();
+-        await refreshGlobalSettings();
+-    }
+-    else {
+-        const rootPath = getWorkspaceRootPath();
+-        const base = applyProjectConfig(diagnostics_1.defaultSettings, rootPath);
+-        const merged = mergeSettings(base, (change.settings?.basilisk || {}));
+-        globalSettings = resolveQccIncludePaths(merged, rootPath);
++
++function invalidateSettings() {
++    // Observe changes even if qcc is the only tool and no edit follows.
++    for (const doc of documents.all()) refreshSavedSnapshot(doc);
++    documentSettings.clear();
++    projectAccess.clear();
++    pendingDiagnostics.clear();
++    completionContexts.clear();
++    const generation = ++workspaceGeneration;
++    globalSettingsReady = refreshGlobalSettings(generation);
++    return generation;
++}
++
++// The native refresh and each local check finish independently. A newer
++// generation owns a separate set, so older completions cannot clear it.
++async function runRefresh(run) {
++    const state = { starting: true, checks: new WeakMap() };
++    activeRefresh = state;
++    for (const doc of documents.all()) state.checks.set(doc, { selecting: true });
++    try {
++        await run(invalidateSettings());
++    } finally {
++        state.starting = false;
+     }
+-    await refreshBasiliskDocumentation(globalSettings);
+-    const qccAvailable = await checkQccAndLog(globalSettings);
++}
++
++async function revalidateDocument(document) {
++    const { checks } = activeRefresh;
++    const check = { selecting: true };
++    checks.set(document, check);
+     try {
+-        await ensureClangd(globalSettings, qccAvailable);
++        await validateTextDocument(document, 'open', check);
++    } finally {
++        if (checks.get(document) === check) checks.delete(document);
+     }
+-    catch (error) {
+-        if (!qccAvailable) {
+-            const message = `clangd error: ${error.message}`;
+-            connection.console.error(message);
+-            void connection.window.showErrorMessage(message);
+-        }
++}
++
++// A client without workspace/configuration pushes settings instead. File and
++// folder notifications refresh paths, but do not replace those preferences.
++connection.onDidChangeConfiguration(async (change) => {
++    if (!hasConfigurationCapability) {
++        clientSettings = change.settings?.basilisk ?? {};
+     }
+-    // Revalidate all open documents
+-    documents.all().forEach((document) => {
+-        void validateTextDocument(document, 'open');
+-    });
++    await runRefresh(generation => refreshTools(generation, true));
+ });
+ connection.onDidChangeWatchedFiles(async () => {
+-    documentSettings.clear();
+-    await refreshGlobalSettings();
++    await runRefresh(generation => refreshTools(generation, false));
++});
++
++async function refreshTools(generation, reloadDocs, revalidate = true) {
++    // Installation docs do not depend on the workspace settings generation.
++    if (reloadDocs) void refreshBasiliskDocumentation();
++    await globalSettingsReady;
++    if (generation !== workspaceGeneration) return;
+     const qccAvailable = await checkQccAndLog(globalSettings);
++    if (generation !== workspaceGeneration) return;
++    // The prior generation's checks were cancelled. Start their replacements
++    // even if a new clangd never answers its initialise request.
++    if (revalidate) {
++        for (const document of documents.all()) void revalidateDocument(document);
++    }
+     try {
+         await ensureClangd(globalSettings, qccAvailable);
+     }
+     catch (error) {
+-        if (!qccAvailable) {
++        if (!qccAvailable && generation === workspaceGeneration) {
+             const message = `clangd error: ${error.message}`;
+             connection.console.error(message);
+             void connection.window.showErrorMessage(message);
+         }
+     }
+-    documents.all().forEach((document) => {
+-        void validateTextDocument(document, 'open');
+-    });
+-});
++}
+ /**
+  * Get document settings
+  */
+-function getDocumentSettings(resource) {
+-    if (!hasConfigurationCapability) {
+-        return Promise.resolve(globalSettings);
++function getDocumentSettings(resource, onSave = false) {
++    // The same URI can now point at a different project within the same
++    // workspace. A lookup belongs to the location where it started.
++    const location = toolPolicy.documentLocation(resource, nativeRoots());
++    const cached = documentSettings.get(resource);
++    if (cached && !(onSave && cached.failed) && sameScope(cached.location, location)) return cached.result;
++    // A document may open before the global preferences arrive. Request
++    // both concurrently, then apply only explicit document overrides.
++    const scoped = hasConfigurationCapability
++        ? connection.workspace.getConfiguration({ scopeUri: resource, section: 'basilisk' }) : null;
++    const entry = { location, failed: false };
++    const current = () => {
++        if (documentSettings.get(resource) !== entry) return false;
++        if (sameScope(location, toolPolicy.documentLocation(resource, nativeRoots()))) return true;
++        // Never relabel an old response if the file changed before didSave.
++        documentSettings.delete(resource);
++        return false;
++    };
++    const unavailable = () => {
++        if (!current()) return null;
++        // Keep lightweight diagnostics on failure. An explicit save or
++        // settings refresh can retry once without a background retry loop.
++        entry.failed = true;
++        entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
++        applyScopedPreference(resource, { enabled: false }, location);
++        return entry.settings;
++    };
++    entry.result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
++        if (!clientPreferencesReady()) return unavailable();
++        if (!current()) return null;
++        const project = applyProjectConfig(diagnostics_1.defaultSettings, location?.directory);
++        // Project headers take precedence. An explicit scoped include list
++        // replaces the global list, including when the scoped list is empty.
++        const inherited = Array.isArray(config?.qcc?.includePaths)
++            ? { ...clientSettings, qcc: {} } : clientSettings;
++        const merged = mergeSettings(mergeSettings(project, inherited), config);
++        if (!project.clangd.enabled) merged.clangd.enabled = false;
++        const base = location?.root || getWorkspaceRootPath() || path.dirname(vscode_uri_1.URI.parse(resource).fsPath);
++        entry.settings = resolveQccIncludePaths(merged, base);
++        applyScopedPreference(resource, config?.clangd, location);
++        return entry.settings;
++    }, unavailable);
++    documentSettings.set(resource, entry);
++    return entry.result;
++}
++// The preference follows the decoded editor path across closes. Keep
++// setting requests, physical admission and version ownership separate.
++function preferenceKey(uri) {
++    return localFilePath(uri) ?? uri;
++}
++
++function applyScopedPreference(uri, preference, location) {
++    const document = documents.get(uri);
++    if (!document) return;
++    const key = preferenceKey(uri);
++    const entry = documentSettings.get(uri);
++    entry.veto = preference?.enabled === false || preference?.mode === 'disabled';
++    if (entry.veto) {
++        scopedOptOuts.add(key);
++        for (const doc of documents.all()) {
++            if (preferenceKey(doc.uri) === key && (clangdDocuments.has(doc.uri) || restartReports.has(doc.uri))) {
++                forwardDidClose(doc);
++            }
++        }
++    } else if (scopedOptOuts.has(key)) {
++        // A refresh clears the settings cache. One alias cannot release a
++        // veto while another open alias still awaits a current reply.
++        const aliases = documents.all().filter(doc => preferenceKey(doc.uri) === key);
++        if (aliases.some(doc => {
++            const other = documentSettings.get(doc.uri);
++            return other?.veto !== false || !sameScope(other.location, location);
++        })) return;
++        // A wholly external header affects workspace search but never
++        // enters the native client. A missing project file must still wait.
++        if (!location && !toolPolicy.externalLocation(uri, nativeRoots())) return;
++        scopedOptOuts.delete(key);
++        if (location) {
++            for (const doc of aliases) forwardDocument(doc, 'refresh');
++        }
+     }
+-    let result = documentSettings.get(resource);
+-    if (!result) {
+-        result = connection.workspace.getConfiguration({
+-            scopeUri: resource,
+-            section: 'basilisk'
+-        }).then((config) => {
+-            const filePath = vscode_uri_1.URI.parse(resource).fsPath;
+-            const base = applyProjectConfig(diagnostics_1.defaultSettings, path.dirname(filePath));
+-            const merged = mergeSettings(base, config);
+-            const rootPath = getWorkspaceRootPath() || path.dirname(filePath);
+-            return resolveQccIncludePaths(merged, rootPath);
+-        });
+-        documentSettings.set(resource, result);
++}
++
++// An editor can replace or restore a file without changing its text version.
++function currentSettings(uri, request) {
++    const entry = documentSettings.get(uri);
++    return entry?.result === request && sameScope(entry.location, toolPolicy.documentLocation(uri, nativeRoots()));
++}
++
++// Opening, saving and native reports can all wait on the same obsolete
++// settings. Reuse any fresh lookup for a document that remains open.
++async function diagnosticSettings(uri, relevant, onSave = false) {
++    let request = getDocumentSettings(uri, onSave);
++    let settings = await request;
++    // The file can disappear and return while both lookups are in flight.
++    // Follow those two transitions only. A failed RPC waits for a save.
++    for (let i = 0; i < 2 && relevant() && !currentSettings(uri, request); i++) {
++        request = getDocumentSettings(uri);
++        settings = await request;
++    }
++    // A save can supersede the replacement even with save checks off.
++    // Join its existing response once. Do not issue another request.
++    if (!settings && relevant()) {
++        const active = documentSettings.get(uri);
++        if (active && active.result !== request) {
++            request = active.result;
++            settings = await request;
++        }
+     }
+-    return result;
++    return { request, settings };
+ }
+-/**
+- * Document opened
+- */
+-documents.onDidOpen(event => {
+-    symbolIndex.indexDocument(event.document);
+-    forwardDidOpen(event.document);
+-    void validateTextDocument(event.document, 'open');
+-});
+-/**
+- * Document content changed
+- */
+-documents.onDidChangeContent(change => {
+-    symbolIndex.indexDocument(change.document);
+-    forwardDidChange(change.document);
+-    void validateTextDocument(change.document, 'change');
++
++// TextDocuments emits a content event on open too. Capture the initial saved
++// version first, then send and validate each revision only once.
++documents.onDidOpen(({ document }) => rememberSaved(document));
++documents.onDidChangeContent(({ document }) => {
++    const trigger = savedDocuments.get(document)?.version === document.version ? 'open' : 'change';
++    const check = activeRefresh?.checks.get(document);
++    const reloaded = trigger === 'change' && (activeRefresh?.starting || check) &&
++        refreshSavedSnapshot(document);
++    symbolIndex.indexDocument(document);
++    forwardDocument(document, trigger);
++    // A check waiting for preferences will pick up the new saved revision.
++    // Replace a check that already selected its input, even during startup.
++    if (reloaded && !check?.selecting) void revalidateDocument(document);
++    else void validateTextDocument(document, trigger);
+ });
+ /**
+  * Document closed
+  */
+ documents.onDidClose(event => {
+     documentSettings.delete(event.document.uri);
++    projectAccess.delete(event.document.uri);
++    for (const [id, context] of completionContexts) {
++        if (context.uri === event.document.uri) completionContexts.delete(id);
++    }
+     symbolIndex.removeDocument(event.document.uri);
+     localDiagnostics.delete(event.document.uri);
+-    localDiagnosticsVersion.delete(event.document.uri);
++    pendingDiagnostics.delete(event.document.uri);
+     clangdDiagnostics.delete(event.document.uri);
+-    clangdDiagnosticsGeneration.delete(event.document.uri);
+     connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
+     forwardDidClose(event.document);
+ });
+@@ -286,25 +424,203 @@ documents.onDidClose(event => {
+  * Document saved - run full diagnostics
+  */
+ documents.onDidSave(async (event) => {
+-    forwardDidSave(event.document);
++    rememberSaved(event.document, workspaceGeneration);
++    forwardDocument(event.document, 'save');
+     void validateTextDocument(event.document, 'save');
+ });
+-async function validateTextDocument(document, trigger) {
+-    const settings = await getDocumentSettings(document.uri);
+-    if (trigger === 'change' && !settings.diagnosticsOnType) {
+-        return;
++
++// Quick hints can also belong to a purely local buffer with no native path.
++function liveHint(check, document) {
++    return check?.live && !check.retargeted && check.version === document.version;
++}
++
++async function refreshWorkspace(generation) {
++    const stopping = stopClangd(true);
++    const roots = selectedClangdRoots();
++    for (const document of documents.all()) {
++        const { uri } = document;
++        // Clear withdrawn files immediately. An unchanged sibling keeps its
++        // last view until its replacement reports for the saved revision.
++        const previous = restartReports.get(uri);
++        const retained = sameLocation(previous?.location, clangdLocation(uri, roots));
++        if (retained) {
++            // Keep the confirmed display but request fresh diagnostics from
++            // the new native client, even if the saved revision is unchanged.
++            keepSavedView(previous, previous.location, document);
++            previous.saved = null;
++        } else restartReports.delete(uri);
++        const local = localDiagnostics.get(uri);
++        const sameProject = local && sameScope(local.location, toolPolicy.documentLocation(uri, nativeRoots()));
++        if (!sameProject) localDiagnostics.delete(uri);
++        const keepLocal = sameProject && (local.compiler.length || liveHint(local, document));
++        if (!retained && (previous || !keepLocal)) {
++            connection.sendDiagnostics({ uri, diagnostics: [] });
++        }
+     }
+-    if (trigger === 'save' && !settings.diagnosticsOnSave) {
++    await stopping;
++    if (generation !== workspaceGeneration) return;
++    await globalSettingsReady;
++    if (generation !== workspaceGeneration) return;
++    for (const doc of documents.all()) void revalidateDocument(doc);
++    const available = await checkQccAndLog(globalSettings);
++    if (generation === workspaceGeneration) await ensureClangd(globalSettings, available);
++}
++async function validateTextDocument(document, trigger, refresh) {
++    const generation = workspaceGeneration;
++    const { uri } = document;
++    // Keep the exact input for an explicit save. A refresh can also receive
++    // a newer verified disk revision while waiting for scoped settings.
++    let version = document.version;
++    let text = document.getText();
++    let saved = trigger === 'open' ? savedSnapshot(document) : savedDocuments.get(document);
++    // Capture this before the wait. The refresh may finish while this
++    // save is still waiting on its own settings response.
++    const savedDuringRefresh = trigger === 'save' && activeRefresh?.checks.has(document);
++    const order = ++nextValidation;
++    const stillOpen = () => generation === workspaceGeneration && documents.get(uri) === document;
++    if (trigger !== 'change') diagnosticsFor(document).refresh(savedDocuments.get(document)?.version);
++    const { request, settings } = await diagnosticSettings(uri, stillOpen, trigger === 'save');
++    if (refresh) refresh.selecting = false;
++    const pending = pendingDiagnostics.get(uri);
++    if (!settings || !stillOpen() || !currentSettings(uri, request) ||
++        (pending?.order ?? 0) > order) return;
++    const scope = documentSettings.get(uri);
++    const checkedLocation = scope.location;
++    // A lookup may have revoked or superseded our original snapshot.
++    // This read must not close a restored native document.
++    const current = savedDocuments.get(document);
++    const prior = localDiagnostics.get(uri);
++    if (refresh) {
++        if (!scope.failed) {
++            // An on-type edit already schedules a check for its own revision.
++            if (settings.diagnosticsOnType && version !== document.version) return;
++            // Syntax hints follow the editor. The compiler can still be
++            // checking a preceding, confirmed save.
++            version = document.version;
++            text = document.getText();
++        } else if (liveHint(prior, document) && sameScope(prior.location, checkedLocation)) {
++            // Reuse only hints already confirmed on type for this document.
++            // A failed lookup cannot initiate a new check of a draft.
++            localDiagnostics.set(uri, { order, generation, settings, version: prior.version, location: checkedLocation,
++                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.version === current?.version });
++            publishDiagnostics(uri, settings, false);
++            return;
++        } else if (current?.text != null) {
++            // A draft can predate the refresh as well as arrive during it.
++            version = current.version;
++            text = current.text;
++        } else if (version !== savedVersions.get(document)) {
++            // No eligible saved text remains for a local hint.
++            localDiagnostics.delete(uri);
++            publishDiagnostics(uri, settings, false);
++            return;
++        }
++        saved = current;
++    }
++    // A dirty edit alone leaves the saved hint eligible. A later save
++    // supersedes that hint even if its file disappears before the reply.
++    const superseded = savedVersions.get(document) !== version;
++    if (trigger === 'open' && !refresh && !current && superseded) return;
++    if (trigger === 'save') {
++        if (current && current === saved) delete current.pendingSaveGeneration;
++        if (!settings.diagnosticsOnSave || superseded) return;
++        // A refresh selects its own live hints if the file disappears.
++        // A waiting save cannot override them after losing its binding.
++        if (current !== saved && (current || savedDuringRefresh)) return;
++    }
++    const matches = check => check?.generation === generation && check.version === version && !check.retargeted &&
++        (!checkedLocation || sameLocation(check.location, checkedLocation));
++    if (trigger === 'change' && (scope.failed || !settings.diagnosticsOnType)) {
++        // A change can be the first observation of a restored or retargeted
++        // file. In save-only mode neither tool necessarily sends a new report.
++        const stale = scope.failed && prior && !currentDisplay(prior, document);
++        if (stale) localDiagnostics.delete(uri);
++        if (stale || (prior?.compiler.length && (prior.retargeted || (prior.interrupted && checkedLocation)))) {
++            publishDiagnostics(uri, settings, !scope.failed);
++        }
+         return;
+     }
+-    const version = document.version;
+-    localDiagnosticsVersion.set(document.uri, version);
+-    const diagnostics = await collectLocalDiagnostics(document, settings, trigger);
+-    if (localDiagnosticsVersion.get(document.uri) !== version) {
++    if (scope.failed) {
++        // A failed response cannot choose the edit policy or start a check.
++        // A retry for the same saved input may still have a result in flight.
++        const fallback = { order, generation, version, location: checkedLocation };
++        if (!matches(pending)) pendingDiagnostics.set(uri, fallback);
++        if (!matches(prior)) {
++            localDiagnostics.set(uri, { ...fallback, settings, fallback: true, checkedSave: version === saved?.version,
++                quick: (0, diagnostics_1.quickValidate)(text), compiler: [] });
++        } else if (trigger === 'save') {
++            // A dirty refresh may already have checked this exact revision.
++            prior.checkedSave = true;
++            if (saved?.text != null && sameLocation(prior.location, checkedLocation) && sameFile(saved.location, checkedLocation)) {
++                prior.interrupted = false;
++            }
++        }
++        publishDiagnostics(uri, settings, false);
+         return;
+     }
+-    localDiagnostics.set(document.uri, diagnostics);
+-    publishDiagnostics(document.uri, settings);
++    const savedText = saved === current && sameFile(saved?.location, checkedLocation) ? saved.text : null;
++    // A first save can receive settings before the open or edit. If its
++    // binding was lost, only on-type mode can check the current editor text.
++    const live = settings.diagnosticsOnType && (trigger !== 'save' || savedText === null);
++    if (live && version !== document.version) return;
++    if (live && trigger !== 'change' && pending?.live && pending.version === version &&
++        pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
++    const compilerText = live ? text : savedText;
++    // A new generation must use fresh settings for any outstanding save.
++    // A current live check covers the save too unless the editor has moved on.
++    if (saved === current && current?.pendingSaveGeneration !== undefined &&
++        current.pendingSaveGeneration !== generation) {
++        delete current.pendingSaveGeneration;
++        if (settings.diagnosticsOnSave && live && savedText !== null && current.version !== version &&
++            toolPolicy.matchesDisk(checkedLocation, savedText)) {
++            // Check the requested save once. Only the newer edit may publish.
++            void compilerDiagnostics(uri, savedText, settings);
++        }
++    }
++    // A repeated save can lose its file while waiting for preferences.
++    // Hints alone must not replace a matching saved check or cancel it.
++    if (trigger === 'save' && (compilerText === null || !checkedLocation)) {
++        const retain = check => (check?.checkedSave || (live && check?.live)) &&
++            matches(check) && currentDisplay(check, document);
++        if (retain(prior)) {
++            publishDiagnostics(uri, settings);
++            return;
++        }
++        if (retain(pending)) return;
++    }
++    // Record the input of this check. A later save, or loss of the path,
++    // must not hide the completed result while its replacement is pending.
++    const checkedSave = savedText !== null && (!live || version === saved.version);
++    const check = {
++        order, generation, location: checkedLocation, settings, live, checkedSave,
++        version: checkedSave ? saved.version : version
++    };
++    pendingDiagnostics.set(uri, check);
++    const diagnostics = await collectLocalDiagnostics(uri, text, compilerText, settings);
++    // The compiler read the captured buffer, even if its file has since
++    // vanished. Keep that result until a newer eligible check takes over.
++    // With on-type checks enabled, even a save result can be overtaken
++    // by an edit while the editor is still resolving its new preferences.
++    if (!stillOpen() || pendingDiagnostics.get(uri) !== check ||
++        (settings.diagnosticsOnType && version !== document.version)) return;
++    const location = toolPolicy.documentLocation(uri, nativeRoots());
++    // A save-only refresh can compile an older revision than its quick checks.
++    const checked = {
++        ...check, ...diagnostics,
++        // Compare a saved warning with the restored file. This value is
++        // never staged or supplied to either native tool.
++        displayText: checkedSave && !settings.diagnosticsOnType && diagnostics.compiler.length ? compilerText : null,
++        interrupted: check.interrupted || !sameLocation(checkedLocation, location)
++    };
++    localDiagnostics.set(uri, checked);
++    const latest = documentSettings.get(uri);
++    if (latest?.settings && currentSettings(uri, latest.result)) {
++        publishDiagnostics(uri, latest.settings);
++    } else {
++        // A hover during removal can leave a missing-path lookup cached or
++        // pending. Keep the checked view only in its original project.
++        publishDiagnostics(uri, settings, sameLocation(checkedLocation, location));
++    }
+ }
+ function mergeStringArrays(primary, secondary) {
+     if (!secondary || secondary.length === 0) {
+@@ -321,51 +637,92 @@ function mergeStringArrays(primary, secondary) {
+     }
+     return merged;
+ }
+-function mergeSettings(base, partial) {
+-    const mergedQcc = {
+-        ...base.qcc,
+-        ...(partial.qcc || {})
+-    };
+-    mergedQcc.includePaths = mergeStringArrays(base.qcc?.includePaths ?? [], partial.qcc?.includePaths);
++function folderKey(folder) {
++    const file = localFilePath(folder.uri);
++    return file ? path.resolve(file) : folder.uri;
++}
++function nativeRoots() {
++    return Array.from(new Set(workspaceFolders.map(folder => folder.uri)));
++}
++function clientPreferencesReady() {
++    return !hasConfigurationCapability || clientSettings !== undefined;
++}
++function nativeToolsAllowed() {
++    return clientPreferencesReady() && toolPolicy.allowsWorkspace(nativeRoots());
++}
++// Only fixed messages enter this set. Never echo client values or project paths.
++const policyNotices = new Set();
++function explainOnce(message) {
++    if (policyNotices.has(message)) return;
++    policyNotices.add(message);
++    connection.console.info(message);
++}
++function hasLaunchSettings(config) {
++    return config.qccPath !== undefined || config.basiliskPath !== undefined ||
++        ['path', 'args', 'compileCommandsDir', 'fallbackFlags'].some(key => config.clangd?.[key] !== undefined);
++}
++function mergeSettings(base, partial = {}) {
++    partial = partial || {};
++    if (hasLaunchSettings(partial)) {
++        explainOnce('The server ignores client launch settings (qccPath, basiliskPath, clangd.path, clangd.args, ' +
++            'clangd.compileCommandsDir and clangd.fallbackFlags). Use BASILISK_QCC_PATH, BASILISK_CLANGD_PATH ' +
++            'and BASILISK in the editor environment for trusted paths.');
++    }
++    const flags = partial.qcc?.includePaths;
++    const includePaths = Array.isArray(flags) ? flags.filter(x => typeof x === 'string') : [];
+     return {
+         ...base,
+-        ...partial,
+-        qcc: mergedQcc,
++        enableDiagnostics: typeof partial.enableDiagnostics === 'boolean' ? partial.enableDiagnostics : base.enableDiagnostics,
++        diagnosticsOnSave: typeof partial.diagnosticsOnSave === 'boolean' ? partial.diagnosticsOnSave : base.diagnosticsOnSave,
++        diagnosticsOnType: typeof partial.diagnosticsOnType === 'boolean' ? partial.diagnosticsOnType : base.diagnosticsOnType,
++        maxNumberOfProblems: Number.isSafeInteger(partial.maxNumberOfProblems) && partial.maxNumberOfProblems >= 0
++            ? partial.maxNumberOfProblems : base.maxNumberOfProblems,
++        qccPath: toolPolicy.qccPath,
++        basiliskPath: toolPolicy.installedBasilisk || '',
++        qcc: { includePaths: mergeStringArrays(base.qcc.includePaths, includePaths) },
+         clangd: {
+             ...base.clangd,
+-            ...(partial.clangd || {})
+-        }
++            path: toolPolicy.clangdPath,
++            enabled: typeof partial.clangd?.enabled === 'boolean' ? partial.clangd.enabled : base.clangd.enabled,
++            mode: ['proxy', 'augment', 'disabled'].includes(partial.clangd?.mode)
++                ? partial.clangd.mode : base.clangd.mode,
++            diagnosticsMode: ['none', 'filtered', 'all', 'full'].includes(partial.clangd?.diagnosticsMode)
++                ? partial.clangd.diagnosticsMode : base.clangd.diagnosticsMode,
++        },
+     };
+ }
+-function projectConfigToSettings(config) {
+-    const partial = {};
+-    if (config.qccPath) {
+-        partial.qccPath = config.qccPath;
+-    }
+-    if (config.basiliskPath) {
+-        partial.basiliskPath = config.basiliskPath;
+-    }
+-    if (config.qcc?.includePaths) {
+-        partial.qcc = { includePaths: config.qcc.includePaths };
+-    }
+-    if (config.clangd) {
+-        partial.clangd = { ...config.clangd };
+-    }
+-    return partial;
+-}
+ function applyProjectConfig(base, startDir) {
+-    if (!startDir) {
+-        return base;
+-    }
+-    const result = (0, projectConfig_1.loadProjectConfig)(startDir);
+-    if (result.error && result.path && !projectConfigWarnings.has(result.path)) {
+-        projectConfigWarnings.add(result.path);
+-        connection.console.warn(`Failed to parse ${result.path}: ${result.error}`);
++    if (!startDir || !nativeToolsAllowed()) {
++        return mergeSettings(base);
+     }
++    const root = toolPolicy.rootForPath(startDir, nativeRoots());
++    if (!root) return mergeSettings(base);
++    const result = (0, projectConfig_1.loadProjectConfig)(startDir, '.comphy-basilisk', root);
+     if (!result.config) {
+-        return base;
+-    }
+-    return mergeSettings(base, projectConfigToSettings(result.config));
++        if (!result.path) return mergeSettings(base);
++        // Do not turn an opt-out into a launch during a partial write.
++        if (!projectConfigWarnings.has(result.path)) {
++            projectConfigWarnings.add(result.path);
++            connection.console.warn(`Cannot load ${result.path}: ${result.error || 'empty file'}. Disabling clangd.`);
++        }
++        return mergeSettings(base, { clangd: { enabled: false } });
++    }
++    // Projects can opt out and select a diagnostic view. They never choose
++    // a binary, enable native access, or supply invocation flags.
++    if (hasLaunchSettings(result.config)) {
++        explainOnce('The server ignores launch settings in .comphy-basilisk. Use BASILISK_QCC_PATH, ' +
++            'BASILISK_CLANGD_PATH and BASILISK in the editor environment. Projects can still specify ' +
++            'include paths, select a diagnostics mode or disable clangd.');
++    }
++    const clangd = result.config.clangd;
++    const disabled = clangd?.enabled === false || clangd?.mode === 'disabled';
++    return mergeSettings(base, {
++        qcc: { includePaths: result.config.qcc?.includePaths },
++        clangd: {
++            enabled: disabled ? false : undefined,
++            diagnosticsMode: clangd?.diagnosticsMode
++        }
++    });
+ }
+ function resolveQccIncludePaths(settings, baseDir) {
+     const includePaths = settings.qcc?.includePaths ?? [];
+@@ -381,45 +738,25 @@ function resolveQccIncludePaths(settings, baseDir) {
+         }
+     };
+ }
+-async function refreshGlobalSettings() {
+-    if (!hasConfigurationCapability) {
+-        return;
+-    }
+-    try {
+-        const config = await connection.workspace.getConfiguration({ section: 'basilisk' });
+-        const rootPath = getWorkspaceRootPath();
+-        const base = applyProjectConfig(diagnostics_1.defaultSettings, rootPath);
+-        const merged = mergeSettings(base, config);
+-        globalSettings = resolveQccIncludePaths(merged, rootPath);
+-    }
+-    catch {
+-        const rootPath = getWorkspaceRootPath();
+-        const base = applyProjectConfig(diagnostics_1.defaultSettings, rootPath);
+-        globalSettings = resolveQccIncludePaths(base, rootPath);
+-    }
+-}
+-async function refreshBasiliskDocumentation(settings) {
+-    const rootPath = getWorkspaceRootPath();
+-    let basiliskRoot = (0, clangdConfig_1.resolveBasiliskRoot)(settings, rootPath);
+-    if (!basiliskRoot && rootPath) {
+-        basiliskRoot = path.join(rootPath, 'basilisk');
+-    }
+-    const docRoots = new Set();
+-    if (basiliskRoot) {
+-        docRoots.add(basiliskRoot);
+-    }
+-    if (rootPath) {
+-        const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(rootPath);
+-        if (srcLocalDir) {
+-            docRoots.add(srcLocalDir);
++async function refreshGlobalSettings(generation) {
++    if (hasConfigurationCapability) {
++        try {
++            const config = await connection.workspace.getConfiguration({ section: 'basilisk' });
++            if (generation !== workspaceGeneration) return;
++            clientSettings = config ?? {};
+         }
+-    }
+-    const includePaths = settings.qcc?.includePaths ?? [];
+-    for (const includePath of includePaths) {
+-        if (shouldIndexIncludePath(includePath, rootPath, basiliskRoot)) {
+-            docRoots.add(includePath);
++        catch {
++            if (generation !== workspaceGeneration) return;
++            // A failed refresh does not grant permission to re-enable tools.
+         }
+     }
++    // Shared process defaults come from the client. Project preferences
++    // belong to the corresponding folder, independently of folder order.
++    globalSettings = mergeSettings(diagnostics_1.defaultSettings, clientSettings);
++}
++async function refreshBasiliskDocumentation() {
++    // Only scan a user-selected installation, not a path from LSP or the project.
++    const docRoots = toolPolicy.installedBasilisk ? [toolPolicy.installedBasilisk] : [];
+     try {
+         await (0, basiliskDocs_1.ensureBasiliskDocs)([...docRoots]);
+     }
+@@ -428,29 +765,25 @@ async function refreshBasiliskDocumentation(settings) {
+         connection.console.warn(message);
+     }
+ }
+-function shouldIndexIncludePath(includePath, workspaceRoot, basiliskRoot) {
+-    if (!includePath) {
++async function checkQccAndLog(settings) {
++    if (!clientPreferencesReady()) {
++        explainOnce('Client preferences unavailable. Using local features until settings refresh.');
+         return false;
+     }
+-    if (path.basename(includePath) === 'src-local') {
+-        return true;
+-    }
+-    if (workspaceRoot && isPathInside(includePath, workspaceRoot)) {
+-        return true;
+-    }
+-    if (basiliskRoot && isPathInside(includePath, basiliskRoot)) {
+-        return true;
++    if (!nativeToolsAllowed()) {
++        let reason = 'A workspace folder is unapproved or unavailable.';
++        if (!process.env.BASILISK_QCC_TRUSTED_ROOTS) reason = 'No trusted roots configured.';
++        else if (!toolPolicy.hasTrustedRoots) reason = 'No configured trusted root resolves to a directory.';
++        else if (!workspaceFolders.length) reason = 'No workspace folder is open.';
++        explainOnce(reason + ' Using local features only. BASILISK_QCC_TRUSTED_ROOTS must list every trusted workspace folder by absolute path.');
++        return false;
+     }
+-    return false;
+-}
+-function isPathInside(candidate, root) {
+-    const relative = path.relative(root, candidate);
+-    if (relative === '') {
+-        return true;
++    if (!toolPolicy.clangdPath) explainOnce('clangd is disabled. BASILISK_CLANGD_PATH must be an absolute path.');
++    if (!toolPolicy.qccPath) {
++        explainOnce('Compiler checks are disabled. BASILISK_QCC_PATH must be an absolute path.');
++        return false;
+     }
+-    return !relative.startsWith('..') && !path.isAbsolute(relative);
+-}
+-async function checkQccAndLog(settings) {
++    settings = mergeSettings(settings);
+     const resolvedQccPath = (0, diagnostics_1.resolveQccPath)(settings);
+     const qccAvailable = resolvedQccPath ? await (0, diagnostics_1.checkQccAvailable)(resolvedQccPath) : false;
+     if (!settings.enableDiagnostics) {
+@@ -458,7 +791,7 @@ async function checkQccAndLog(settings) {
+     }
+     if (!qccAvailable) {
+         connection.console.warn(`qcc compiler not found at '${settings.qccPath}'. ` +
+-            'Diagnostics will be limited. Set basilisk.qccPath in settings.');
++            'Diagnostics will be limited. Set BASILISK_QCC_PATH in the Zed process environment.');
+     }
+     else {
+         const label = resolvedQccPath || settings.qccPath;
+@@ -467,25 +800,70 @@ async function checkQccAndLog(settings) {
+     return qccAvailable;
+ }
+ function getWorkspaceRootPath() {
+-    if (workspaceRootUri) {
+-        return vscode_uri_1.URI.parse(workspaceRootUri).fsPath;
+-    }
+-    if (workspaceFolders && workspaceFolders.length > 0) {
+-        return vscode_uri_1.URI.parse(workspaceFolders[0].uri).fsPath;
+-    }
+-    return null;
++    return workspaceFolders.length ? localFilePath(workspaceFolders[0].uri) : null;
+ }
+-function buildClangdConfigKey(settings, args, compileCommandsDir) {
+-    return JSON.stringify({
+-        path: settings.clangd.path,
+-        args,
+-        compileCommandsDir,
+-        fallbackFlags: settings.clangd.fallbackFlags
+-    });
++function selectedClangdRoots() {
++    const roots = nativeRoots();
++    const selected = new Map();
++    const approved = toolPolicy.approvedRoots(roots);
++    if (!approved) return selected;
++    for (const [index, uri] of roots.entries()) {
++        const root = approved[index];
++        const project = applyProjectConfig(diagnostics_1.defaultSettings, root);
++        // Client-wide enablement cannot override a folder's opt-out.
++        if (project.clangd.enabled) selected.set(uri, root);
++    }
++    return selected;
++}
++
++// Two missing paths can share local settings, never native membership.
++function sameScope(left, right) {
++    return left === right || sameLocation(left, right);
++}
++
++function sameFile(left, right) {
++    return left && right && left.target === right.target && left.directory === right.directory;
+ }
++
++function sameLocation(left, right) {
++    return sameFile(left, right) && left.root === right.root && left.targetRoot === right.targetRoot;
++}
++
++// Directory links follow the physical project. For a file link, both
++// physical projects must be selected and each directory must allow forwarding.
++function clangdLocation(uri, roots = clangdRoots) {
++    if (scopedOptOuts.has(preferenceKey(uri))) return null;
++    const location = toolPolicy.documentLocation(uri, nativeRoots());
++    if (!location) return null;
++    const selected = new Set(roots.values());
++    if (!selected.has(location.root) || !selected.has(location.targetRoot)) return null;
++    const cached = projectAccess.get(uri);
++    if (sameLocation(cached?.location, location)) return cached.enabled ? location : null;
++    const dirs = new Set([location.directory, path.dirname(location.target)]);
++    const enabled = Array.from(dirs).every(dir =>
++        applyProjectConfig(diagnostics_1.defaultSettings, dir).clangd.enabled);
++    projectAccess.set(uri, { location, enabled });
++    return enabled ? location : null;
++}
++
++function syncedWithClangd(doc) {
++    const sent = clangdDocuments.get(doc.uri);
++    return sent && sent.version === doc.version && sameLocation(sent.location, clangdLocation(doc.uri));
++}
++
+ async function ensureClangd(settings, qccAvailable) {
++    const request = ++clangdRequest;
++    const generation = workspaceGeneration;
++    if (!nativeToolsAllowed() || !toolPolicy.clangdPath) {
++        await stopClangd();
++        return;
++    }
++    settings = mergeSettings(settings);
+     const clangdSettings = settings.clangd;
+-    const shouldEnable = clangdSettings.enabled && clangdSettings.mode === 'proxy' && !qccAvailable;
++    const clangdPath = resolveExecutableOnPath(clangdSettings.path);
++    const mode = clangdSettings.mode;
++    const shouldEnable = clangdPath && clangdSettings.enabled &&
++        (mode === 'augment' || (mode === 'proxy' && !qccAvailable));
+     if (!shouldEnable) {
+         await stopClangd();
+         return;
+@@ -493,125 +871,300 @@ async function ensureClangd(settings, qccAvailable) {
+     if (!initializeParams) {
+         return;
+     }
+-    const rootPath = getWorkspaceRootPath();
++    const roots = selectedClangdRoots();
++    if (!roots.size) {
++        await stopClangd();
++        return;
++    }
++    const [rootUri, rootPath] = roots.entries().next().value;
+     const basiliskRoot = (0, clangdConfig_1.resolveBasiliskRoot)(settings, rootPath);
+-    const compileCommandsDir = (0, clangdConfig_1.resolvePathSetting)(clangdSettings.compileCommandsDir, rootPath) ||
+-        (basiliskRoot ? basiliskRoot : '');
+-    const args = [...clangdSettings.args];
+-    if (compileCommandsDir) {
+-        args.push(`--compile-commands-dir=${compileCommandsDir}`);
+-    }
+-    const derivedFallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
+-    const fallbackFlags = (0, clangdConfig_1.mergeFlags)(clangdSettings.fallbackFlags, derivedFallbackFlags);
+-    const nextKey = buildClangdConfigKey({
+-        ...settings,
+-        clangd: {
+-            ...settings.clangd,
+-            fallbackFlags
+-        }
+-    }, args, compileCommandsDir);
++    const args = ['--enable-config=false'];
++    if (basiliskRoot) args.push(`--compile-commands-dir=${basiliskRoot}`);
++    const fallbackFlags = (0, clangdConfig_1.deriveBasiliskFallbackFlags)(basiliskRoot);
++    const nextKey = JSON.stringify({ roots: Array.from(roots), clangdPath, args, fallbackFlags });
+     if (clangdClient && clangdConfigKey === nextKey && clangdClient.isReady()) {
++        clangdGeneration = generation;
++        // The file can disappear or return without an editor notification.
++        // Reconcile membership, keeping already-sent versions untouched.
++        for (const doc of documents.all()) forwardDocument(doc, 'refresh');
+         return;
+     }
+-    await stopClangd();
+-    clangdClient = new clangdClient_1.ClangdClient({
+-        path: clangdSettings.path,
++    await stopClangd(true);
++    if (request !== clangdRequest || generation !== workspaceGeneration || !nativeToolsAllowed()) return;
++    const client = new clangdClient_1.ClangdClient({
++        path: clangdPath,
+         args,
+-        rootUri: workspaceRootUri,
+-        workspaceFolders,
++        rootUri,
++        workspaceFolders: workspaceFolders.filter(folder => roots.has(folder.uri)),
+         fallbackFlags
+     }, connection.console);
+-    clangdClient.onDiagnostics((uri, diagnostics) => {
++    clangdClient = client;
++    clangdRoots = roots;
++    let warnedUnversioned = false;
++    client.onDiagnostics((reportedUri, diagnostics, version) => {
++        const doc = openDocument(documents, reportedUri);
++        if (!doc || client !== clangdClient) return;
++        const uri = doc.uri;
++        const sent = clangdDocuments.get(uri);
++        if (!sent || !sameLocation(sent.location, clangdLocation(uri))) return;
++        // A versioned reply can still describe the last save after another
++        // edit. Unversioned replies require a synchronised current buffer.
++        const confirmed = Number.isInteger(version);
++        const revision = !confirmed ? doc.version : version === sent.nativeVersion
++            ? sent.version : version === sent.saved?.nativeVersion ? sent.saved.version : null;
++        if (revision === null) return;
++        const current = revision === doc.version && revision === sent.version;
++        // A save can be waiting for settings even after its edit reached clangd.
++        const snapshot = savedDocuments.get(doc);
++        const saved = confirmed && snapshot?.text != null && revision === snapshot.version &&
++            sameFile(snapshot.location, sent.location) &&
++            (revision === sent.version || revision === sent.saved?.version);
++        if (!current && !saved) return;
++        const cache = diagnosticsFor(doc);
+         const normalized = diagnostics.map((diagnostic) => ({
+             ...diagnostic,
+             source: diagnostic.source || 'clangd'
+         }));
+-        const generation = (clangdDiagnosticsGeneration.get(uri) ?? 0) + 1;
+-        clangdDiagnosticsGeneration.set(uri, generation);
+-        void (async () => {
+-            const settings = await getDocumentSettings(uri);
+-            if (clangdDiagnosticsGeneration.get(uri) !== generation) {
+-                return;
++        // Cache both views against this revision before configuration can
++        // change. clangd may never send another report for an unchanged file.
++        const text = current ? doc.getText() : snapshot.text;
++        const filtered = (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, text);
++        const report = cache.record(revision, normalized, filtered, doc.version, confirmed);
++        const generation = workspaceGeneration;
++        const relevant = () => generation === workspaceGeneration && client === clangdClient &&
++            documents.get(uri) === doc && clangdDiagnostics.get(uri) === cache &&
++            (cache.saved === report || (cache.latest === report && doc.version === revision));
++        void diagnosticSettings(uri, relevant).then(({ request, settings }) => {
++            if (!settings || !relevant() || !currentSettings(uri, request) || !syncedWithClangd(doc)) return;
++            if (!report.confirmed && diagnostics.length && !warnedUnversioned && settings.diagnosticsOnSave &&
++                !settings.diagnosticsOnType && settings.clangd.diagnosticsMode !== 'none') {
++                warnedUnversioned = true;
++                connection.console.warn('Save-only mode needs versioned diagnostics. Ignoring unversioned clangd reports.');
+             }
+-            let nextDiagnostics = [];
+-            if (settings.clangd.diagnosticsMode === 'none') {
+-                nextDiagnostics = [];
+-            }
+-            else if (settings.clangd.diagnosticsMode === 'filtered') {
+-                const document = documents.get(uri);
+-                nextDiagnostics = document
+-                    ? (0, basiliskDetect_1.filterClangdDiagnostics)(normalized, document.getText())
+-                    : normalized;
+-            }
+-            else {
+-                nextDiagnostics = normalized;
+-            }
+-            clangdDiagnostics.set(uri, nextDiagnostics);
+-            if (settings.diagnosticsOnType) {
+-                publishDiagnostics(uri, settings);
+-            }
+-        })();
++            if (cache.match(settings, doc.version) === report) publishDiagnostics(uri, settings);
++        });
+     });
+-    clangdClient.onLog((message) => {
++    client.onLog((message) => {
+         connection.console.log(message.trim());
+     });
+     try {
+-        await clangdClient.start(initializeParams);
+-        clangdConfigKey = nextKey;
+-        if (!clangdClient.isReady()) {
+-            await stopClangd();
+-            throw new Error('clangd failed to initialize');
++        await client.start(initializeParams);
++        if (client !== clangdClient) return;
++        if (!client.isReady()) throw new Error('clangd failed to initialize');
++        if (generation !== workspaceGeneration || request !== clangdRequest || !nativeToolsAllowed()) {
++            return stopClangd(true);
+         }
++        clangdGeneration = generation;
++        clangdConfigKey = nextKey;
++        client.onDisconnect(() => {
++            if (client === clangdClient) void stopClangd(clangdGeneration !== workspaceGeneration);
++        });
++        for (const doc of documents.all()) forwardDocument(doc, 'refresh');
+     }
+     catch (error) {
+-        await stopClangd();
++        if (client !== clangdClient) return;
++        await stopClangd(generation !== workspaceGeneration);
+         throw error;
+     }
+ }
+-async function stopClangd() {
+-    if (clangdClient) {
+-        await clangdClient.stop();
+-    }
++async function stopClangd(restarting = false) {
++    const client = clangdClient;
+     clangdClient = null;
++    clangdGeneration = -1;
++    if (restarting) {
++        // Preserve both views when on-type and save-only reports differ.
++        // An overlapping refresh may run before the next client is ready.
++        for (const [uri, sent] of clangdDocuments) {
++            const cache = clangdDiagnostics.get(uri);
++            if (cache?.visible || cache?.saved || cache?.savedView) {
++                const { visible, saved, savedView } = cache;
++                restartReports.set(uri, { visible, saved, savedView, location: sent.location });
++            }
++        }
++    } else {
++        // A failed or disabled client cannot update its old warnings.
++        // Withdraw only the native view, leaving local and qcc checks intact.
++        for (const uri of new Set([...restartReports.keys(), ...clangdDocuments.keys()])) {
++            const view = restartReports.get(uri) || clangdDiagnostics.get(uri);
++            if (view?.visible || view?.savedView) {
++                publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
++            }
++        }
++        restartReports.clear();
++    }
++    clangdRoots.clear();
++    clangdDocuments.clear();
++    nativeVersions.clear();
++    completionContexts.clear();
+     clangdConfigKey = null;
+     clangdDiagnostics.clear();
+-    clangdDiagnosticsGeneration.clear();
++    if (client) await client.stop();
+ }
+-function shouldProxyToClangd(settings) {
+-    return (settings.clangd.enabled &&
+-        settings.clangd.mode === 'proxy' &&
+-        clangdClient !== null &&
+-        clangdClient.isReady());
++// A settings notification invalidates the current permission immediately.
++// Only a completed refresh can authorise replay, requests or further edits.
++function clangdReady() {
++    return clangdGeneration === workspaceGeneration && clangdClient?.isReady();
+ }
+-async function collectLocalDiagnostics(document, settings, trigger) {
+-    const diagnostics = [];
+-    const runOnType = settings.diagnosticsOnType;
+-    const runOnSave = settings.diagnosticsOnSave;
+-    const runQuick = trigger === 'open' ||
+-        (trigger === 'change' && runOnType) ||
+-        (trigger === 'save' && runOnSave);
+-    if (runQuick) {
+-        diagnostics.push(...(0, diagnostics_1.quickValidate)(document.getText()));
+-    }
+-    const runQcc = settings.enableDiagnostics &&
+-        ((trigger === 'change' && runOnType) ||
+-            (trigger === 'save' && runOnSave) ||
+-            (trigger === 'open' && runOnSave));
++function coversWorkspace(external) {
++    const roots = nativeRoots();
++    if (!roots.every(root => clangdRoots.has(root))) return false;
++    // A system header opened outside the project need not be sent to
++    // clangd. An unsaved or excluded project buffer needs the local index.
++    for (const doc of documents.all()) {
++        if (scopedOptOuts.has(preferenceKey(doc.uri))) return false;
++        if (syncedWithClangd(doc)) continue;
++        const location = toolPolicy.externalLocation(doc.uri, roots);
++        if (!location) return false;
++        if (external) {
++            // clangd can resolve the directory but keep the file link name.
++            // Use only the three paths known from this open header.
++            const file = localFilePath(doc.uri);
++            const { directory, target } = location;
++            external.set(file, target);
++            external.set(path.join(directory, path.basename(file)), target);
++            external.set(target, target);
++        }
++    }
++    return true;
++}
++
++function shouldProxyToClangd(settings, uri = null, external) {
++    const mode = settings.clangd.mode;
++    if (!clangdReady() || !nativeToolsAllowed() || !settings.clangd.enabled ||
++        (mode !== 'proxy' && mode !== 'augment')) return false;
++    if (!uri) return coversWorkspace(external);
++    const doc = documents.get(uri);
++    return doc && syncedWithClangd(doc);
++}
++async function collectLocalDiagnostics(uri, text, compilerText, settings) {
++    // The caller already filtered edits and saves. Opening or refreshing a
++    // file must recheck the selected input under either diagnostic mode.
++    const quick = (0, diagnostics_1.quickValidate)(text);
++    return { quick, compiler: await compilerDiagnostics(uri, compilerText, settings) };
++}
++
++async function compilerDiagnostics(uri, compilerText, settings) {
++    const workspaceRoot = toolPolicy.rootForDocument(uri, nativeRoots());
++    const runQcc = clientPreferencesReady() && compilerText !== null && toolPolicy.qccPath && workspaceRoot &&
++        settings.enableDiagnostics && (settings.diagnosticsOnType || settings.diagnosticsOnSave);
+     if (runQcc) {
+         try {
+-            const compilerDiagnostics = await (0, diagnostics_1.runDiagnostics)(document.uri, document.getText(), settings, connection.console);
+-            diagnostics.push(...compilerDiagnostics);
++            return await (0, diagnostics_1.runDiagnostics)(uri, compilerText,
++                { ...mergeSettings(settings), workspaceRoot }, connection.console);
+         }
+         catch (error) {
+             const message = error?.message || String(error);
+             connection.console.warn(`qcc diagnostics failed: ${message}`);
+         }
+     }
+-    return diagnostics;
++    return [];
++}
++function diagnosticsFor(document) {
++    const { uri } = document;
++    if (!clangdDiagnostics.has(uri)) {
++        const cache = new DiagnosticCache();
++        cache.refresh(savedDocuments.get(document)?.version);
++        clangdDiagnostics.set(uri, cache);
++    }
++    return clangdDiagnostics.get(uri);
++}
++function nativeReport(uri, settings) {
++    if (shouldProxyToClangd(settings, uri)) {
++        return clangdDiagnostics.get(uri)?.display(settings, documents.get(uri).version);
++    }
++    // A save can finish while a replacement client is still starting.
++    // Displaying an earlier warning never grants permission to send a buffer.
++    if (clangdReady() || !settings.clangd.enabled || settings.clangd.mode === 'disabled') return null;
++    const parked = restartReports.get(uri);
++    const view = parked || clangdDiagnostics.get(uri);
++    const prior = parked || clangdDocuments.get(uri);
++    if (!view || !prior || !sameLocation(prior.location, clangdLocation(uri, selectedClangdRoots()))) return null;
++    if (settings.diagnosticsOnType) return view.visible;
++    if (!settings.diagnosticsOnSave) return null;
++    // A restart can coincide with enabling a previously hidden save-only
++    // view. Use the matching report even if it was never shown before.
++    keepSavedView(view, prior.location, documents.get(uri));
++    view.visible = view.savedView;
++    return view.savedView;
++}
++
++function keepSavedView(view, location, document) {
++    const saved = savedDocuments.get(document);
++    if (saved?.text != null && view.saved?.version === saved.version &&
++        sameFile(saved.location, location)) view.savedView = view.saved;
++}
++
++function currentBuffer(checked, document) {
++    return checked?.generation === workspaceGeneration && checked.version === document?.version;
++}
++
++function currentDisplay(checked, document) {
++    if (!checked || checked.generation !== workspaceGeneration) return false;
++    if (!checked.checkedSave || checked.settings.diagnosticsOnType) return currentBuffer(checked, document);
++    // An edit can overtake a save-only result. Only another save replaces
++    // that revision, even if the saved input is no longer safe to replay.
++    const savedVersion = savedDocuments.get(document)?.version;
++    if (savedVersion === undefined || checked.version === savedVersion) return true;
++    // A failed hover can retire clangd before the new saved qcc check
++    // completes. Keep the last result until that actual replacement arrives.
++    const pending = pendingDiagnostics.get(document.uri);
++    return pending?.checkedSave && pending.order > checked.order && pending.version === savedVersion &&
++        sameLocation(pending.location, checked.location);
++}
++
++function compilerReportVisible(checked, document) {
++    if (!document) return false;
++    const location = toolPolicy.documentLocation(document.uri, nativeRoots());
++    if (checked.retargeted) {
++        checked.compiler = [];
++        return false;
++    }
++    if (!location) return checked.generation === workspaceGeneration;
++    if (!sameLocation(checked.location, location)) return false;
++
++    // A folder refresh can leave the same document open in the same
++    // project. On-type diagnostics can come from an edit or an explicit save.
++    if (!checked.interrupted || currentBuffer(checked, document) ||
++        (checked.settings.diagnosticsOnType && checked.version === document.version)) return true;
++
++    // A newer draft cannot establish what returned at this path. Resolve
++    // the interruption once to avoid reading the file on every edit.
++    checked.interrupted = false;
++    if (checked.displayText === null || checked.version !== savedVersions.get(document) ||
++        !toolPolicy.matchesDisk(location, checked.displayText)) {
++        checked.compiler = [];
++        return false;
++    }
++    return true;
+ }
+-function publishDiagnostics(uri, settings) {
+-    const clangd = clangdDiagnostics.get(uri) || [];
+-    const local = localDiagnostics.get(uri) || [];
++
++function publishDiagnostics(uri, settings, includeClangd = true) {
++    const document = documents.get(uri);
++    const scope = documentSettings.get(uri);
++    let checked = localDiagnostics.get(uri);
++    // A failed preference request cannot grant access. Keep only results
++    // authorised for the relevant saved or live revision.
++    if (scope?.failed && settings === scope.settings) {
++        includeClangd = false;
++        if (currentDisplay(checked, document)) settings = checked.settings;
++        else checked = null;
++    } else if (checked?.fallback && !currentDisplay(checked, document)) {
++        checked = null;
++    } else if (checked?.settings.diagnosticsOnType && checked.version !== document?.version) {
++        // Turning off clangd does not change the document. A real edit does.
++        checked = null;
++    }
++    const mode = settings.clangd.diagnosticsMode;
++    const report = includeClangd && mode !== 'none' ? nativeReport(uri, settings) : null;
++    const clangd = report ? (mode === 'filtered' ? report.filtered : report.all) : [];
++    // Quick checks depend only on the captured text. A compiler result
++    // belongs to the project that supplied its headers.
++    const local = checked?.quick.slice() ?? [];
++    if (checked?.compiler.length && settings.enableDiagnostics &&
++        (settings.diagnosticsOnType || (settings.diagnosticsOnSave && checked.checkedSave)) &&
++        compilerReportVisible(checked, document)) {
++        local.push(...checked.compiler);
++    }
+     const merged = dedupeDiagnostics([...clangd, ...local]);
+     const limited = merged.slice(0, settings.maxNumberOfProblems);
+     connection.sendDiagnostics({ uri, diagnostics: limited });
+@@ -637,50 +1190,172 @@ function dedupeDiagnostics(diagnostics) {
+     }
+     return result;
+ }
+-function forwardDidOpen(document) {
+-    if (!clangdClient) {
+-        return;
++// A workspace restart clears reports. It must not turn unsaved edits into
++// the initial saved text. Never replay a snapshot at a different location.
++function rememberSaved(document, pendingSaveGeneration) {
++    const { uri, version } = document;
++    const location = toolPolicy.savedLocation(uri);
++    savedVersions.set(document, version);
++    savedDocuments.set(document, { version, location, text: location ? document.getText() : null, pendingSaveGeneration });
++}
++
++// A lookup can be the only observation of a broken link or a missing
++// file. Completed diagnostics may still describe the open editor buffer,
++// but its saved text must never be staged or replayed at a later target.
++function observeFile(uri, location) {
++    const saved = savedDocuments.get(documents.get(uri));
++    if (saved?.location && !sameFile(saved.location, location)) {
++        saved.text = null;
++        delete saved.pendingSaveGeneration;
++    }
++    // An out-of-project link and a missing file both have no admitted
++    // location. Distinguish a temporary loss from an observed change of target.
++    for (const check of [localDiagnostics.get(uri), pendingDiagnostics.get(uri)]) {
++        if (!check?.location) continue;
++        if (!location) check.interrupted = true;
++        else if (!sameFile(check.location, location)) check.retargeted = true;
+     }
+-    clangdClient.notify('textDocument/didOpen', {
+-        textDocument: {
+-            uri: document.uri,
+-            languageId: document.languageId,
+-            version: document.version,
+-            text: document.getText()
++}
++
++// A reload can arrive as an ordinary edit, with no save notification.
++// At refresh, adopt the live revision only if the same admitted file now
++// contains that exact text. Later edits must not change this snapshot.
++function refreshSavedSnapshot(document) {
++    const saved = savedSnapshot(document);
++    if (!saved?.location || saved.version === document.version) return;
++    const { uri, version } = document;
++    const location = toolPolicy.documentLocation(uri, nativeRoots());
++    if (!sameFile(saved.location, location) || saved.text === null) return;
++    const text = document.getText();
++    if (text === saved.text || !toolPolicy.matchesDisk(location, text)) return;
++    savedVersions.set(document, version);
++    savedDocuments.set(document, { version, location, text });
++    diagnosticsFor(document).refresh(version);
++    const sent = clangdDocuments.get(uri);
++    if (sent) sent.pendingSave = true;
++    return true;
++}
++
++function savedSnapshot(document, location) {
++    const saved = savedDocuments.get(document);
++    // Temporary exclusion does not move the file. A missing file or a
++    // changed link requires a new open or save, even at the same version.
++    if (!saved) return;
++    if (!saved.location) {
++        // A new file can appear without didSave. Only the original, unchanged
++        // revision may acquire its first binding, and only if the bytes match.
++        if (saved.version !== document.version) return saved;
++        const first = location || toolPolicy.documentLocation(document.uri, nativeRoots());
++        if (!first) return saved;
++        const text = document.getText();
++        if (!toolPolicy.matchesDisk(first, text)) {
++            savedDocuments.delete(document);
++            return;
+         }
+-    });
++        saved.location = first;
++        saved.text = text;
++        return saved;
++    }
++    if (saved.text !== null && sameFile(saved.location, location || toolPolicy.savedLocation(document.uri))) return saved;
++    savedDocuments.delete(document);
++    // A file can return before the settings response. Retire the native
++    // copy too, so reopening the same version asks for fresh diagnostics.
++    forwardDidClose(document, true);
+ }
+-function forwardDidChange(document) {
+-    if (!clangdClient) {
+-        return;
+-    }
+-    clangdClient.notify('textDocument/didChange', {
+-        textDocument: {
+-            uri: document.uri,
+-            version: document.version
+-        },
+-        contentChanges: [
+-            {
+-                text: document.getText()
+-            }
+-        ]
+-    });
++
++// An editor may restart its version count on reopen. Keep native versions
++// increasing per path until the client exits, including across didClose.
++function nextNativeVersion(uri, version) {
++    const file = localFilePath(uri);
++    const previous = nativeVersions.get(file);
++    const next = previous === undefined ? version : Math.max(previous + 1, version);
++    nativeVersions.set(file, next);
++    return next;
+ }
+-function forwardDidClose(document) {
+-    if (!clangdClient) {
++
++function forwardDocument(document, trigger) {
++    const { uri, languageId, version } = document;
++    if (trigger !== 'change') projectAccess.delete(uri);
++    const ready = clangdReady();
++    const location = ready ? clangdLocation(uri) : null;
++    const snapshot = savedSnapshot(document, location);
++    const prior = clangdDocuments.get(uri);
++    if (!ready) {
++        if (trigger === 'save' && prior) prior.pendingSave = true;
+         return;
+     }
+-    clangdClient.notify('textDocument/didClose', {
+-        textDocument: { uri: document.uri }
+-    });
++    const previous = restartReports.get(uri);
++    const membership = prior || previous;
++    if (membership && !sameLocation(membership.location, location)) {
++        const physical = toolPolicy.documentLocation(uri, nativeRoots());
++        forwardDidClose(document, !sameLocation(membership.location, physical));
++    }
++    if (!location) return;
++    restartReports.delete(uri);
++    const saved = sameFile(snapshot?.location, location) ? snapshot : null;
++
++    const update = (revision, text, options = {}) => {
++        const nativeVersion = nextNativeVersion(uri, revision);
++        clangdClient.notify('textDocument/didChange', {
++            textDocument: { uri, version: nativeVersion },
++            contentChanges: [{ text }],
++            ...options
++        });
++        clangdDocuments.set(uri, { version: revision, nativeVersion, location, saved: clangdDocuments.get(uri).saved });
++    };
++    if (!clangdDocuments.has(uri)) {
++        const cache = diagnosticsFor(document);
++        if (sameLocation(previous?.location, location)) cache.restore(previous);
++        // didOpen gets a report for its own revision. If no report survived
++        // for the last save, open it first and then send the current edit.
++        const first = saved && !cache.saved ? saved : { version, text: document.getText() };
++        const nativeVersion = nextNativeVersion(uri, first.version);
++        clangdClient.notify('textDocument/didOpen', {
++            textDocument: { uri, languageId, version: nativeVersion, text: first.text }
++        });
++        const initial = first.version === snapshot?.version ? { version: first.version, nativeVersion } : null;
++        clangdDocuments.set(uri, { version: first.version, nativeVersion, location, saved: initial });
++    } else if (trigger === 'save' || (prior.pendingSave && saved)) {
++        const check = saved || { version, text: document.getText() };
++        const sent = clangdDocuments.get(uri);
++        // clangd can skip identical text after an undo even if the earlier
++        // report is still in flight. An actual save retries a missing result.
++        const cache = diagnosticsFor(document);
++        const request = { wantDiagnostics: true, forceRebuild: true };
++        if (sent.version !== check.version) {
++            update(check.version, check.text, request);
++        } else if (!cache.hasReport(check.version)) {
++            // Request the current revision without resending the edit.
++            clangdClient.notify('textDocument/didChange', {
++                textDocument: { uri, version: sent.nativeVersion }, contentChanges: [], ...request
++            });
++        }
++        const active = clangdDocuments.get(uri);
++        active.saved = { version: check.version, nativeVersion: active.nativeVersion };
++        active.pendingSave = false;
++        clangdClient.notify('textDocument/didSave', { textDocument: { uri } });
++    }
++    if (clangdDocuments.get(uri).version !== version) update(version, document.getText());
+ }
+-function forwardDidSave(document) {
+-    if (!clangdClient) {
+-        return;
++function forwardDidClose(document, fileChanged = false) {
++    const { uri } = document;
++    const view = restartReports.get(uri) || clangdDiagnostics.get(uri);
++    restartReports.delete(uri);
++    clangdDiagnostics.delete(uri);
++    // Save-only edits do not schedule a new publication. Withdraw the old
++    // native view now, without dropping the editor's quick syntax hints.
++    const checked = localDiagnostics.get(uri);
++    const recheck = fileChanged && checked?.compiler.length;
++    if (recheck) checked.interrupted = true;
++    // Until a new report arrives only withdraw a visible native view
++    // or a result known to belong to another target.
++    if (documents.get(uri) === document && (view?.visible || view?.savedView || (recheck && checked.retargeted))) {
++        publishDiagnostics(uri, documentSettings.get(uri)?.settings || globalSettings, false);
++    }
++    if (!clangdDocuments.delete(uri)) return;
++    if (clangdClient?.isReady()) {
++        clangdClient.notify('textDocument/didClose', { textDocument: { uri } });
+     }
+-    clangdClient.notify('textDocument/didSave', {
+-        textDocument: { uri: document.uri }
+-    });
+ }
+ function getBasiliskCompletionItems(document, params) {
+     if (!completionItems) {
+@@ -714,33 +1389,19 @@ function normalizeCompletionResult(result) {
+     }
+     return result;
+ }
+-function tagCompletionItems(items, source) {
+-    return items.map((item) => {
+-        const tagged = { ...item };
+-        if (tagged.data && typeof tagged.data === 'object' && !Array.isArray(tagged.data)) {
+-            tagged.data = {
+-                ...tagged.data,
+-                _basiliskSource: source
+-            };
+-        }
+-        else {
+-            tagged._basiliskSource = source;
+-        }
+-        return tagged;
+-    });
+-}
+-function isClangdCompletionItem(item) {
+-    const data = item.data;
+-    if (data && data._basiliskSource === 'clangd') {
+-        return true;
+-    }
+-    const tagged = item;
+-    return tagged._basiliskSource === 'clangd';
+-}
+-function mergeCompletionResults(clangdResult, basiliskItems) {
++function mergeCompletionResults(clangdResult, basiliskItems, uri) {
+     const clangdList = normalizeCompletionResult(clangdResult);
+-    const taggedClangd = tagCompletionItems(clangdList.items, 'clangd');
+-    const taggedBasilisk = tagCompletionItems(basiliskItems, 'basilisk');
++    const document = documents.get(uri);
++    const origin = { uri, document, version: document?.version, client: clangdClient,
++        sent: clangdDocuments.get(uri), scope: documentSettings.get(uri) };
++    const taggedClangd = clangdList.items.map(item => {
++        if (!origin.client?.supportsCompletionResolve) return item;
++        const id = ++nextCompletionId;
++        // Keep the origin and the original opaque clangd data server-side.
++        completionContexts.set(id, { ...origin, item });
++        if (completionContexts.size > 2048) completionContexts.delete(completionContexts.keys().next().value);
++        return { ...item, data: { _basiliskCompletion: id } };
++    });
+     const seen = new Set();
+     const merged = [];
+     const pushItem = (item) => {
+@@ -752,7 +1413,7 @@ function mergeCompletionResults(clangdResult, basiliskItems) {
+         merged.push(item);
+     };
+     taggedClangd.forEach(pushItem);
+-    taggedBasilisk.forEach(pushItem);
++    basiliskItems.forEach(pushItem);
+     return {
+         isIncomplete: clangdList.isIncomplete ?? false,
+         items: merged
+@@ -839,33 +1500,74 @@ function mergeHovers(primary, secondary) {
+     }
+     return combined;
+ }
+-/**
+- * Completion handler
+- */
+-connection.onCompletion(async (params) => {
+-    const document = documents.get(params.textDocument.uri);
+-    const basiliskItems = getBasiliskCompletionItems(document, params);
+-    const settings = await getDocumentSettings(params.textDocument.uri);
+-    if (!shouldProxyToClangd(settings)) {
+-        return basiliskItems;
+-    }
++async function requestClangd(method, params, external) {
++    const uri = params.textDocument?.uri;
++    const client = clangdClient;
++    const generation = workspaceGeneration;
++    const document = uri && documents.get(uri);
++    const version = document?.version;
++    // Undefined means no native answer. A successful null or empty list
++    // can instead mean that clangd found no matching location.
++    if (!clangdReady() || (uri && !document)) return undefined;
++    const waitingForScope = scopedOptOuts.has(preferenceKey(uri));
++    if (uri && !waitingForScope && !clangdDocuments.has(uri)) return undefined;
++    let sent = uri && clangdDocuments.get(uri);
++    const requestedLocation = uri && toolPolicy.documentLocation(uri, nativeRoots());
++    const config = uri ? getDocumentSettings(uri) : null;
++    const settings = config ? await config : globalSettings;
++    if (waitingForScope && !sent) sent = clangdDocuments.get(uri);
++    const current = (paths) => {
++        // A revoked or replaced client can fall back to the unchanged
++        // document. Never look up an old position in a different edit.
++        if ((uri && (documents.get(uri) !== document || document.version !== version)) ||
++            (client === clangdClient && generation !== workspaceGeneration)) {
++            throw new node_1.ResponseError(node_1.LSPErrorCodes.ContentModified, 'Language server context changed');
++        }
++        // A first save can replace the scoped settings without incrementing
++        // the text version. Check the same promise on both sides of the RPC.
++        if (uri && (clangdDocuments.get(uri) !== sent ||
++            !sameLocation(requestedLocation, documentSettings.get(uri)?.location) ||
++            !currentSettings(uri, config))) return false;
++        return client === clangdClient && shouldProxyToClangd(settings, uri, paths);
++    };
++    if (!current()) return undefined;
++    let result;
+     try {
+-        const clangdResult = await clangdClient?.request('textDocument/completion', params);
+-        return mergeCompletionResults(clangdResult, basiliskItems);
++        result = await client.request(method, params);
+     }
+     catch {
+-        return basiliskItems;
++        result = undefined;
+     }
++    return current(external) ? result : undefined;
++}
++
++connection.onCompletion(async (params) => {
++    const uri = params.textDocument.uri;
++    const document = documents.get(uri);
++    const basiliskItems = getBasiliskCompletionItems(document, params);
++    const result = await requestClangd('textDocument/completion', params);
++    return result ? mergeCompletionResults(result, basiliskItems, uri) : basiliskItems;
+ });
+ /**
+  * Completion item resolution
+  */
+ connection.onCompletionResolve(async (item) => {
+     let resolved = item;
+-    if (isClangdCompletionItem(item) && clangdClient?.isReady()) {
++    const id = item.data?._basiliskCompletion;
++    const context = completionContexts.get(id);
++    const client = clangdClient;
++    const current = () => {
++        if (!context || completionContexts.get(id) !== context || !context.scope?.settings) return false;
++        const { uri, document, version, sent, scope } = context;
++        return client === context.client && client === clangdClient &&
++            document && documents.get(uri) === document && document.version === version &&
++            clangdDocuments.get(uri) === sent && documentSettings.get(uri) === scope &&
++            currentSettings(uri, scope.result) && shouldProxyToClangd(scope.settings, uri);
++    };
++    if (current()) {
+         try {
+-            const clangdResolved = await clangdClient.request('completionItem/resolve', item);
+-            if (clangdResolved) {
++            const clangdResolved = await client.request('completionItem/resolve', context.item);
++            if (clangdResolved && current()) {
+                 resolved = clangdResolved;
+             }
+         }
+@@ -890,20 +1592,20 @@ connection.onHover(async (params) => {
+     if (!document) {
+         return null;
+     }
+-    const settings = await getDocumentSettings(params.textDocument.uri);
+     const basiliskHover = buildBasiliskHover(document, params);
+-    let clangdHover = null;
+-    if (shouldProxyToClangd(settings)) {
+-        try {
+-            const result = await clangdClient?.request('textDocument/hover', params);
+-            clangdHover = result || null;
+-        }
+-        catch {
+-            clangdHover = null;
+-        }
+-    }
++    const clangdHover = await requestClangd('textDocument/hover', params);
+     return mergeHovers(clangdHover, basiliskHover);
+ });
++// Only an event name at its declaration is a positive Basilisk match.
++// Common names such as init occur in unrelated simulations.
++function eventAtCursor(uri, symbolInfo) {
++    const { line, character } = symbolInfo.range.start;
++    const event = symbolIndex.getDocumentSymbols(uri).find(symbol =>
++        symbol.kind === node_1.SymbolKind.Event && symbol.name === symbolInfo.word &&
++        symbol.selectionRange.start.line === line && symbol.selectionRange.start.character === character);
++    return event ? { uri, range: event.selectionRange } : null;
++}
++
+ /**
+  * Go to definition handler
+  */
+@@ -912,25 +1614,15 @@ connection.onDefinition(async (params) => {
+     if (!document) {
+         return null;
+     }
+-    const settings = await getDocumentSettings(params.textDocument.uri);
+-    if (shouldProxyToClangd(settings)) {
+-        try {
+-            const result = await clangdClient?.request('textDocument/definition', params);
+-            if (result) {
+-                return result;
+-            }
+-        }
+-        catch {
+-            // Fall back to Basilisk symbols.
+-        }
+-    }
++    const result = await requestClangd('textDocument/definition', params);
++    if (Array.isArray(result) ? result.length : result) return result;
+     const symbolInfo = (0, symbols_1.findSymbolAtPosition)(document, params.position);
+     if (!symbolInfo) {
+         return null;
+     }
+-    const { word } = symbolInfo;
+-    // Find in symbol index
+-    const symbol = symbolIndex.findDefinition(word);
++    const event = eventAtCursor(document.uri, symbolInfo);
++    if (event || result !== undefined) return event ?? result;
++    const symbol = symbolIndex.findDefinition(symbolInfo.word);
+     if (symbol) {
+         return symbol.location;
+     }
+@@ -945,24 +1637,15 @@ connection.onReferences(async (params) => {
+     if (!document) {
+         return [];
+     }
+-    const settings = await getDocumentSettings(params.textDocument.uri);
+-    if (shouldProxyToClangd(settings)) {
+-        try {
+-            const result = await clangdClient?.request('textDocument/references', params);
+-            if (Array.isArray(result)) {
+-                return result;
+-            }
+-        }
+-        catch {
+-            // Fall back to Basilisk references.
+-        }
+-    }
++    const result = await requestClangd('textDocument/references', params);
++    if (Array.isArray(result) && result.length) return result;
+     const symbolInfo = (0, symbols_1.findSymbolAtPosition)(document, params.position);
+-    if (!symbolInfo) {
+-        return [];
++    if (!symbolInfo) return [];
++    if (result !== undefined) {
++        const event = params.context?.includeDeclaration && eventAtCursor(document.uri, symbolInfo);
++        return event ? [event] : [];
+     }
+-    const { word } = symbolInfo;
+-    const references = (0, symbols_1.findReferences)(document, word);
++    const references = (0, symbols_1.findReferences)(document, symbolInfo.word);
+     return references.map(range => ({
+         uri: params.textDocument.uri,
+         range
+@@ -972,43 +1655,38 @@ connection.onReferences(async (params) => {
+  * Document symbols handler
+  */
+ connection.onDocumentSymbol(async (params) => {
+-    const settings = await getDocumentSettings(params.textDocument.uri);
+-    if (shouldProxyToClangd(settings)) {
+-        try {
+-            const result = await clangdClient?.request('textDocument/documentSymbol', params);
+-            if (Array.isArray(result)) {
+-                return result;
+-            }
+-        }
+-        catch {
+-            // Fall back to Basilisk symbols.
+-        }
+-    }
++    const result = await requestClangd('textDocument/documentSymbol', params);
++    if (Array.isArray(result) && result.length) return result;
+     return symbolIndex.getDocumentSymbols(params.textDocument.uri);
+ });
+ /**
+  * Workspace symbols handler
+  */
+ connection.onWorkspaceSymbol(async (params) => {
+-    const settings = globalSettings;
+-    if (shouldProxyToClangd(settings)) {
+-        try {
+-            const result = await clangdClient?.request('workspace/symbol', params);
+-            if (Array.isArray(result)) {
+-                return result;
+-            }
+-        }
+-        catch {
+-            // Fall back to Basilisk symbols.
+-        }
+-    }
+-    const symbols = symbolIndex.findSymbols(params.query);
+-    return symbols.map(s => ({
++    const external = new Map();
++    const result = await requestClangd('workspace/symbol', params, external);
++    const native = Array.isArray(result) ? result : [];
++    if (native.length && !external.size) return native;
++    // Decode equivalent URIs locally. Only files already classified as open
++    // and external can supplement the native list.
++    const key = symbol => {
++        const target = external.get(localFilePath(symbol.location?.uri));
++        return target && JSON.stringify([symbol.name, target, symbol.location?.range?.start?.line]);
++    };
++    const seen = new Set(native.map(key));
++    const matches = symbolIndex.findSymbols(params.query).filter(symbol => {
++        if (!native.length) return true;
++        const identity = key(symbol);
++        if (!identity || seen.has(identity)) return false;
++        seen.add(identity);
++        return true;
++    });
++    return native.concat(matches.map(s => ({
+         name: s.name,
+         kind: s.kind,
+         location: s.location,
+         containerName: s.containerName
+-    }));
++    })));
+ });
+ /**
+  * Semantic tokens handler
+@@ -1075,4 +1753,4 @@ connection.languages.semanticTokens.on((params) => {
+ documents.listen(connection);
+ connection.listen();
+ connection.console.log('Basilisk C Language Server started');
+-//# sourceMappingURL=server.js.map
+\ No newline at end of file
++//# sourceMappingURL=server.js.map
+diff --git a/lsp/symbols.js b/lsp/symbols.js
+index 2cd42b05d8a94a266a033757413c906cfe7e9e15..78fe0186126b619702f0fdf279fe347651ad2c72 100644
+--- a/lsp/symbols.js
++++ b/lsp/symbols.js
+@@ -79,6 +79,13 @@ class SymbolIndex {
+     }
+ }
+ exports.SymbolIndex = SymbolIndex;
++// The mask and the original line have identical offsets. Keep inline
++// parameter comments in the displayed signature, not the masking spaces.
++function parameterText(source, masked, match) {
++    const start = masked.indexOf('(') + 1;
++    return source.slice(start, start + match.length).trim();
++}
++
+ /**
+  * Extract symbols from a document
+  */
+@@ -89,13 +96,15 @@ function extractSymbols(document) {
+     // Track brace depth for scope
+     let braceDepth = 0;
+     let currentContainer = null;
++    let inBlockComment = false;
+     for (let lineNum = 0; lineNum < lines.length; lineNum++) {
+-        const line = lines[lineNum];
++        let line = lines[lineNum];
++        // Mask block comments for all declarations without moving UTF-16 columns.
++        const code = inBlockComment || line.includes('/*') ? line.split('') : null;
+         // Update brace depth, ignoring braces inside strings and comments
+         let inString = false;
+         let inChar = false;
+         let inLineComment = false;
+-        let inBlockComment = false;
+         let escaped = false;
+         for (let i = 0; i < line.length; i++) {
+             const char = line[i];
+@@ -118,6 +127,7 @@ function extractSymbols(document) {
+                 }
+                 if (char === '/' && nextChar === '*') {
+                     inBlockComment = true;
++                    code[i] = code[i + 1] = ' ';
+                     i++; // skip next char
+                     continue;
+                 }
+@@ -125,11 +135,13 @@ function extractSymbols(document) {
+             // Check for block comment end
+             if (inBlockComment && char === '*' && nextChar === '/') {
+                 inBlockComment = false;
++                code[i] = code[i + 1] = ' ';
+                 i++; // skip next char
+                 continue;
+             }
+             // Skip if in any comment
+             if (inLineComment || inBlockComment) {
++                if (inBlockComment) code[i] = ' ';
+                 continue;
+             }
+             // Handle string delimiters
+@@ -155,11 +167,12 @@ function extractSymbols(document) {
+                 }
+             }
+         }
++        if (code) line = code.join('');
+         // Extract events
+-        const eventMatch = /^\s*event\s+(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
++        const eventMatch = /^(\s*event\s+)(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
+         if (eventMatch) {
+             const documentation = extractDocComment(lines, lineNum);
+-            const symbol = createSymbol(eventMatch[1], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[2].trim()})`, lineNum, eventMatch.index, line.length, documentation);
++            const symbol = createSymbol(eventMatch[2], vscode_languageserver_1.SymbolKind.Event, `event (${parameterText(lines[lineNum], line, eventMatch[3])})`, lineNum, eventMatch[1].length, line.length, documentation);
+             symbols.push(symbol);
+             currentContainer = symbol;
+             continue;
+@@ -169,11 +182,11 @@ function extractSymbols(document) {
+         if (funcMatch && !isKeyword(funcMatch[2])) {
+             const returnType = funcMatch[1];
+             const funcName = funcMatch[2];
+-            const params = funcMatch[3];
++            const params = parameterText(lines[lineNum], line, funcMatch[3]);
+             // Skip if it looks like a foreach or control statement
+             if (!basiliskLanguage_1.CONTROL_KEYWORDS.includes(funcName)) {
+                 const documentation = extractDocComment(lines, lineNum);
+-                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params.trim()})`, lineNum, 0, line.length, documentation);
++                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params})`, lineNum, 0, line.length, documentation);
+                 symbols.push(symbol);
+                 currentContainer = symbol;
+             }
+@@ -237,8 +250,11 @@ function extractSymbols(document) {
+                     closingLine = j;
+                     const closingMatch = /}\s*(\w+)\s*;/.exec(lines[j]);
+                     if (closingMatch) {
+-                        const symbol = createSymbol(closingMatch[1], vscode_languageserver_1.SymbolKind.Struct, 'typedef struct', lineNum, 0, line.length, documentation);
+-                        // Set range to include entire struct
++                        const name = closingMatch[1];
++                        const column = lines[j].indexOf(name, closingMatch.index + 1);
++                        const symbol = createSymbol(name, vscode_languageserver_1.SymbolKind.Struct,
++                            'typedef struct', closingLine, column, lines[closingLine].length, documentation);
++                        // Navigation selects the name, while the outline spans the declaration.
+                         symbol.range = vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(lineNum, 0), vscode_languageserver_1.Position.create(closingLine, lines[closingLine].length));
+                         symbols.push(symbol);
+                     }
+@@ -426,4 +442,4 @@ function findReferences(document, symbolName) {
+ function escapeRegex(str) {
+     return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ }
+-//# sourceMappingURL=symbols.js.map
+\ No newline at end of file
++//# sourceMappingURL=symbols.js.map

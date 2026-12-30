@@ -108,40 +108,6 @@ impl BasiliskQccExtension {
         Err(message)
     }
 
-    fn resolve_user_binary_path(path: &str, worktree: &zed::Worktree) -> String {
-        let path_obj = Path::new(path);
-        if path_obj.is_absolute() {
-            return path.to_string();
-        }
-
-        if let Some(found) = worktree.which(path) {
-            return found;
-        }
-
-        let worktree_candidate = PathBuf::from(worktree.root_path()).join(path);
-        worktree_candidate.to_string_lossy().to_string()
-    }
-
-    fn command_from_user_binary(
-        &self,
-        binary: zed::settings::CommandSettings,
-        worktree: &zed::Worktree,
-    ) -> Result<zed::Command> {
-        let raw_path = binary
-            .path
-            .ok_or_else(|| "lsp.qcc-lsp.binary.path is empty".to_string())?;
-
-        let command = Self::resolve_user_binary_path(&raw_path, worktree);
-        let args = binary.arguments.unwrap_or_default();
-        let env = binary
-            .env
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<Vec<(String, String)>>();
-
-        Ok(zed::Command { command, args, env })
-    }
-
     fn get_lsp_settings(worktree: &zed::Worktree) -> zed::settings::LspSettings {
         LspSettings::for_worktree(SERVER_ID, worktree).unwrap_or_default()
     }
@@ -157,11 +123,9 @@ impl zed::Extension for BasiliskQccExtension {
         language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
-        let settings = Self::get_lsp_settings(worktree);
-        if let Some(binary) = settings.binary {
-            return self.command_from_user_binary(binary, worktree);
-        }
-
+        // Zed applies binary overrides after it asks for this command.
+        let settings = LspSettings::for_worktree(SERVER_ID, worktree)?;
+        check_server_settings(&settings)?;
         self.ensure_node_dependencies(language_server_id)?;
 
         let node = zed::node_binary_path()?;
@@ -227,6 +191,17 @@ impl zed::Extension for BasiliskQccExtension {
             "basilisk": user_settings,
         })))
     }
+}
+
+fn check_server_settings(settings: &LspSettings) -> Result<()> {
+    if let Some(binary) = &settings.binary {
+        if binary.path.is_some() || binary.arguments.is_some() || binary.env.is_some() {
+            return Err(
+                "Remove lsp.qcc-lsp.binary overrides before using the bundled server".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn extract_clangd_mode(settings: Option<&Value>) -> String {
@@ -360,5 +335,23 @@ mod tests {
                 }
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn reject_binary_overrides_before_starting_the_server() {
+        assert!(check_server_settings(&LspSettings::default()).is_ok());
+        for binary in [
+            json!({"env": {"BASILISK_QCC_TRUSTED_ROOTS": "/project"}}),
+            json!({"arguments": ["--stdio"]}),
+            json!({"path": "/opt/node"}),
+        ] {
+            let settings = zed::serde_json::from_value(json!({"binary": binary})).unwrap();
+            assert!(check_server_settings(&settings).is_err());
+        }
     }
 }

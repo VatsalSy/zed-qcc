@@ -79,6 +79,13 @@ class SymbolIndex {
     }
 }
 exports.SymbolIndex = SymbolIndex;
+// The mask and the original line have identical offsets. Keep inline
+// parameter comments in the displayed signature, not the masking spaces.
+function parameterText(source, masked, match) {
+    const start = masked.indexOf('(') + 1;
+    return source.slice(start, start + match.length).trim();
+}
+
 /**
  * Extract symbols from a document
  */
@@ -91,7 +98,9 @@ function extractSymbols(document) {
     let currentContainer = null;
     let inBlockComment = false;
     for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-        const line = lines[lineNum];
+        let line = lines[lineNum];
+        // Mask block comments for all declarations without moving UTF-16 columns.
+        const code = inBlockComment || line.includes('/*') ? line.split('') : null;
         // Update brace depth, ignoring braces inside strings and comments
         let inString = false;
         let inChar = false;
@@ -118,6 +127,7 @@ function extractSymbols(document) {
                 }
                 if (char === '/' && nextChar === '*') {
                     inBlockComment = true;
+                    code[i] = code[i + 1] = ' ';
                     i++; // skip next char
                     continue;
                 }
@@ -125,11 +135,13 @@ function extractSymbols(document) {
             // Check for block comment end
             if (inBlockComment && char === '*' && nextChar === '/') {
                 inBlockComment = false;
+                code[i] = code[i + 1] = ' ';
                 i++; // skip next char
                 continue;
             }
             // Skip if in any comment
             if (inLineComment || inBlockComment) {
+                if (inBlockComment) code[i] = ' ';
                 continue;
             }
             // Handle string delimiters
@@ -155,11 +167,12 @@ function extractSymbols(document) {
                 }
             }
         }
+        if (code) line = code.join('');
         // Extract events
-        const eventMatch = /^\s*event\s+(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
+        const eventMatch = /^(\s*event\s+)(\w+)\s*\(([^)]*)\)\s*\{?/.exec(line);
         if (eventMatch) {
             const documentation = extractDocComment(lines, lineNum);
-            const symbol = createSymbol(eventMatch[1], vscode_languageserver_1.SymbolKind.Event, `event (${eventMatch[2].trim()})`, lineNum, eventMatch.index, line.length, documentation);
+            const symbol = createSymbol(eventMatch[2], vscode_languageserver_1.SymbolKind.Event, `event (${parameterText(lines[lineNum], line, eventMatch[3])})`, lineNum, eventMatch[1].length, line.length, documentation);
             symbols.push(symbol);
             currentContainer = symbol;
             continue;
@@ -169,11 +182,11 @@ function extractSymbols(document) {
         if (funcMatch && !isKeyword(funcMatch[2])) {
             const returnType = funcMatch[1];
             const funcName = funcMatch[2];
-            const params = funcMatch[3];
+            const params = parameterText(lines[lineNum], line, funcMatch[3]);
             // Skip if it looks like a foreach or control statement
             if (!basiliskLanguage_1.CONTROL_KEYWORDS.includes(funcName)) {
                 const documentation = extractDocComment(lines, lineNum);
-                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params.trim()})`, lineNum, 0, line.length, documentation);
+                const symbol = createSymbol(funcName, vscode_languageserver_1.SymbolKind.Function, `${returnType} ${funcName}(${params})`, lineNum, 0, line.length, documentation);
                 symbols.push(symbol);
                 currentContainer = symbol;
             }
@@ -237,8 +250,11 @@ function extractSymbols(document) {
                     closingLine = j;
                     const closingMatch = /}\s*(\w+)\s*;/.exec(lines[j]);
                     if (closingMatch) {
-                        const symbol = createSymbol(closingMatch[1], vscode_languageserver_1.SymbolKind.Struct, 'typedef struct', lineNum, 0, line.length, documentation);
-                        // Set range to include entire struct
+                        const name = closingMatch[1];
+                        const column = lines[j].indexOf(name, closingMatch.index + 1);
+                        const symbol = createSymbol(name, vscode_languageserver_1.SymbolKind.Struct,
+                            'typedef struct', closingLine, column, lines[closingLine].length, documentation);
+                        // Navigation selects the name, while the outline spans the declaration.
                         symbol.range = vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(lineNum, 0), vscode_languageserver_1.Position.create(closingLine, lines[closingLine].length));
                         symbols.push(symbol);
                     }

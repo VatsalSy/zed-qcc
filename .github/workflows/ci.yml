@@ -30,3 +30,10 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets --all-features
+
+      - name: Test the bundled language server and snapshot sync
+        run: |
+          deps="$(mktemp -d "$RUNNER_TEMP/zed-deps.XXXXXXXX")"
+          npm install --prefix "$deps" --ignore-scripts --no-save --no-package-lock --no-audit --no-fund \
+            vscode-languageserver@9.0.1 vscode-languageserver-textdocument@1.0.12 vscode-uri@3.1.0
+          NODE_PATH="$deps/node_modules" node --test --test-concurrency=1 tests/*.test.js

@@ -139,17 +139,14 @@ function toSeverity(severity) {
     }
 }
 function resolveQccCandidates(settings) {
-    const candidates = [];
-    if (settings.qccPath) {
-        candidates.push(settings.qccPath);
+    // Only the default lookup may fall back to another installation.
+    if (settings.qccPath !== undefined && settings.qccPath !== 'qcc') {
+        return settings.qccPath && path.isAbsolute(settings.qccPath) ? [settings.qccPath] : [];
     }
+    const candidates = ['qcc'];
     const basiliskRoots = [];
     if (settings.basiliskPath) {
         basiliskRoots.push(settings.basiliskPath);
-    }
-    const envBasilisk = process.env.BASILISK;
-    if (envBasilisk && envBasilisk !== settings.basiliskPath) {
-        basiliskRoots.push(envBasilisk);
     }
     for (const root of basiliskRoots) {
         candidates.push(path.join(root, 'qcc'));
@@ -195,6 +192,35 @@ function createDiagnostic(parsed) {
         message: parsed.message
     };
 }
+// LSP exit can terminate Node before a pending diagnostic reaches finally.
+// Track only private directories created here, never scan the temp root.
+const activeChecks = new Map();
+function cleanupCheck(dir, logger) {
+    activeChecks.delete(dir);
+    try {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+    catch (error) {
+        logger?.warn(`Could not remove private qcc diagnostic directory: ${error.message}`);
+    }
+}
+process.once('exit', () => {
+    for (const [dir, child] of activeChecks) {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch { /* The compiler may have exited. */ }
+        }
+        cleanupCheck(dir);
+    }
+});
+
+function missingCompiler(program) {
+    return {
+        range: vscode_languageserver_1.Range.create(0, 0, 0, 1),
+        severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
+        source: 'basilisk-lsp',
+        message: `qcc compiler not found at '${program}'. Set BASILISK_QCC_PATH in the Zed process environment.`
+    };
+}
 /**
  * Run qcc to check for syntax errors
  */
@@ -203,23 +229,20 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         return [];
     }
     const diagnostics = [];
-    const resolvedQccPath = resolveQccPath(settings) || settings.qccPath;
-    let tempFile = null;
+    const resolvedQccPath = resolveQccPath(settings);
+    if (!resolvedQccPath) return settings.qccPath ? [missingCompiler(settings.qccPath)] : [];
+    let tempDir = null;
     const originalPath = uriToFsPath(documentUri);
     const originalDir = path.dirname(originalPath);
-    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir);
+    const srcLocalDir = (0, projectConfig_1.findSrcLocalDir)(originalDir, settings.workspaceRoot);
     try {
-        // Create a temporary file with the content
-        const tempRoot = os.tmpdir();
-        const fileName = path.basename(originalPath);
-        tempFile = path.join(tempRoot, `basilisk_${Date.now()}_${fileName}`);
-        // Ensure the temp file has .c extension for qcc
-        if (!tempFile.endsWith('.c')) {
-            tempFile += '.c';
-        }
-        fs.writeFileSync(tempFile, content);
-        const tempDir = path.dirname(tempFile);
-        const tempBase = path.basename(tempFile);
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basilisk-qcc-'));
+        // Reuse the private directory's unique suffix so a quoted project
+        // include such as "input.c" cannot select the translation unit itself.
+        const tempBase = path.basename(tempDir).replaceAll('-', '_') + '.c';
+        const tempFile = path.join(tempDir, tempBase);
+        const physicalFile = path.join(fs.realpathSync(tempDir), tempBase);
+        fs.writeFileSync(tempFile, content, { flag: 'wx', mode: 0o600 });
         // Build qcc command. Use the basename and run from the temp directory so
         // qcc can generate its intermediate -cpp.c file alongside the input.
         const args = [
@@ -242,7 +265,9 @@ async function runDiagnostics(documentUri, content, settings, logger) {
                 continue;
             }
             seen.add(includeDir);
-            args.push('-I', includeDir);
+            // qcc resolves quoted includes before invoking the C compiler.
+            // Its own search recognises the directory attached to -I.
+            args.push('-I' + includeDir);
         }
         args.push(tempBase);
         // Set up environment
@@ -253,19 +278,16 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         // Run qcc
         const result = await runCommand(resolvedQccPath, args, {
             env,
-            cwd: tempDir
+            cwd: tempDir,
+            onSpawn: child => activeChecks.set(tempDir, child)
         });
         // Parse output
         const allOutput = result.stderr + result.stdout;
         const parsedDiagnostics = parseGccOutput(allOutput);
-        // Filter diagnostics to only include those for our file
-        const baseFileName = path.basename(tempFile);
+        // Compiler output uses paths relative to its staging directory.
         for (const parsed of parsedDiagnostics) {
-            // Match if the file is our temp file or the original file
-            const parsedBase = path.basename(parsed.file);
-                if (parsedBase === baseFileName ||
-                    parsedBase === path.basename(originalPath) ||
-                    parsed.file.includes(baseFileName)) {
+            const source = path.resolve(tempDir, parsed.file);
+            if (source === tempFile || source === physicalFile || source === originalPath) {
                 const diagnostic = createDiagnostic(parsed);
                 diagnostics.push(diagnostic);
                 if (diagnostics.length >= settings.maxNumberOfProblems) {
@@ -277,13 +299,8 @@ async function runDiagnostics(documentUri, content, settings, logger) {
     catch (error) {
         // If qcc is not found or fails, add a diagnostic
         const err = error;
-        if (err.message.includes('ENOENT') || err.message.includes('not found')) {
-            diagnostics.push({
-                range: vscode_languageserver_1.Range.create(vscode_languageserver_1.Position.create(0, 0), vscode_languageserver_1.Position.create(0, 1)),
-                severity: vscode_languageserver_1.DiagnosticSeverity.Warning,
-                source: 'basilisk-lsp',
-                message: `qcc compiler not found at '${resolvedQccPath}'. Set basilisk.qccPath in settings.`
-            });
+        if (err.code === 'ENOENT' && err.path === resolvedQccPath) {
+            diagnostics.push(missingCompiler(resolvedQccPath));
         }
         else if (logger) {
             const message = err?.message ? err.message : String(error);
@@ -291,15 +308,7 @@ async function runDiagnostics(documentUri, content, settings, logger) {
         }
     }
     finally {
-        // Clean up temp file
-        if (tempFile && fs.existsSync(tempFile)) {
-            try {
-                fs.unlinkSync(tempFile);
-            }
-            catch {
-                // Ignore cleanup errors
-            }
-        }
+        if (tempDir) cleanupCheck(tempDir, logger);
     }
     return diagnostics;
 }
@@ -318,11 +327,16 @@ function runCommand(command, args, options) {
             reject(error);
             return;
         }
+        options.onSpawn?.(process);
         let stdout = '';
         let stderr = '';
         const timer = setTimeout(() => {
-            process.kill();
+            // A compiler helper can keep the pipes open after qcc exits.
             reject(new Error(`Command timed out after ${timeout}ms`));
+            process.stdout?.destroy();
+            process.stderr?.destroy();
+            process.stdin?.destroy();
+            if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL');
         }, timeout);
         process.stdout?.on('data', (data) => {
             stdout += data.toString();
