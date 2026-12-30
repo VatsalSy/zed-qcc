@@ -1434,11 +1434,11 @@ echo "$input:1:1: warning: compiler result" >&2
     assert.deepEqual(native(saved), ['ordinary warning']);
 });
 
-async function openNewDocument(t, { existing = false, globalConfiguration } = {}) {
+async function openNewDocument(t, { existing = false, trusted = true, globalConfiguration } = {}) {
     const f = fixture(t);
     const file = path.join(f.root, 'first.c');
     const uri = f.uri(file);
-    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: f.root,
+    const client = makeClient(t, { ...process.env, BASILISK: '', BASILISK_QCC_TRUSTED_ROOTS: trusted ? f.root : '',
         BASILISK_QCC_PATH: '', BASILISK_CLANGD_PATH: '' }, { deferScopedConfiguration: true, globalConfiguration });
     client.send({ id: 1, method: 'initialize', params: {
         rootUri: f.uri(f.root), capabilities: { workspace: { configuration: true } }
@@ -6356,41 +6356,63 @@ for (const kind of ['watched', 'folder']) {
     });
 }
 
-for (const timing of ['before', 'after']) {
-    test(`a clean saved hint survives an edit ${timing} a failed scoped refresh`, { timeout: 10000 }, async t => {
-        if (process.platform === 'win32') return t.skip('POSIX fixture');
-        const { client, file, uri, text, scoped, first } = await openNewDocument(t, {
-            existing: true, globalConfiguration: { diagnosticsOnType: false, diagnosticsOnSave: true }
+for (const source of ['opened', 'local only', 'saved after typing']) {
+    for (const timing of ['before', 'after']) {
+        test(`a clean saved hint survives an edit ${timing} a failed scoped refresh, ${source}`, { timeout: 10000 }, async t => {
+            if (process.platform === 'win32') return t.skip('POSIX fixture');
+            const { client, file, uri, text, scoped, first } = await openNewDocument(t, {
+                existing: true, trusted: source !== 'local only',
+                globalConfiguration: { diagnosticsOnType: false, diagnosticsOnSave: true }
+            });
+            const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
+            const typed = source === 'saved after typing';
+            client.send({ id: first.id, result: [{ diagnosticsOnType: true, diagnosticsOnSave: !typed }] });
+            let saved = (await client.receive(published)).params.diagnostics;
+            assert.match(saved[0].message, /Field 'field'/);
+            let version = 1;
+            let contents = text;
+            if (typed) {
+                // Saving this revision updates the snapshot without another on-type check.
+                contents = 'scalar updated;\n';
+                const start = client.received.length;
+                client.send({ method: 'textDocument/didChange', params: {
+                    textDocument: { uri, version: ++version }, contentChanges: [{ text: contents }]
+                } });
+                saved = (await client.receive((m, i) => i >= start && published(m))).params.diagnostics;
+                assert.match(saved[0].message, /Field 'updated'/);
+                fs.writeFileSync(file, contents);
+                client.send({ method: 'textDocument/didSave', params: { textDocument: { uri } } });
+            }
+            if (source === 'opened') {
+                client.send({ method: 'workspace/didChangeConfiguration', params: { settings: {} } });
+            } else {
+                client.send({ method: 'workspace/didChangeWatchedFiles', params: { changes: [{ uri, type: 2 }] } });
+            }
+            const refresh = await client.receive(m => scoped(m) && m !== first);
+            const edit = async () => {
+                client.send({ method: 'textDocument/didChange', params: {
+                    textDocument: { uri, version: ++version }, contentChanges: [{ text: '  scalar draft;\n' }]
+                } });
+                // The token position confirms the server has applied the edit.
+                client.send({ id: 10, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
+                const reply = await client.receive(m => m.id === 10 && !m.method);
+                assert.deepEqual(reply.result.data.slice(0, 2), [0, 2]);
+            };
+            if (timing === 'before') await edit();
+            const offset = client.received.length;
+            client.send({ id: refresh.id, error: { code: -32603, message: 'scope unavailable' } });
+            await client.receive((m, i) => i >= offset && published(m));
+            if (timing === 'after') await edit();
+            client.send({ id: 11, method: 'shutdown', params: null });
+            assert.equal((await client.receive(m => m.id === 11 && !m.method)).result, null);
+            const stopped = once(client.proc, 'exit');
+            client.send({ method: 'exit', params: null });
+            assert.deepEqual(await stopped, [0, null]);
+            assert.equal(fs.readFileSync(file, 'utf8'), contents);
+            assert.equal(client.received.filter(scoped).length, 2);
+            for (const m of client.received.slice(offset).filter(published)) assert.deepEqual(m.params.diagnostics, saved);
         });
-        const published = m => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri;
-        client.send({ id: first.id, result: [{ diagnosticsOnType: true }] });
-        const saved = (await client.receive(published)).params.diagnostics;
-        assert.match(saved[0].message, /Field 'field'/);
-        client.send({ method: 'workspace/didChangeConfiguration', params: { settings: {} } });
-        const refresh = await client.receive(m => scoped(m) && m !== first);
-        const edit = async () => {
-            client.send({ method: 'textDocument/didChange', params: {
-                textDocument: { uri, version: 2 }, contentChanges: [{ text: '  scalar draft;\n' }]
-            } });
-            // The token position confirms the server has applied the edit.
-            client.send({ id: 10, method: 'textDocument/semanticTokens/full', params: { textDocument: { uri } } });
-            const reply = await client.receive(m => m.id === 10 && !m.method);
-            assert.deepEqual(reply.result.data.slice(0, 2), [0, 2]);
-        };
-        if (timing === 'before') await edit();
-        const offset = client.received.length;
-        client.send({ id: refresh.id, error: { code: -32603, message: 'scope unavailable' } });
-        await client.receive((m, i) => i >= offset && published(m));
-        if (timing === 'after') await edit();
-        client.send({ id: 11, method: 'shutdown', params: null });
-        assert.equal((await client.receive(m => m.id === 11 && !m.method)).result, null);
-        const stopped = once(client.proc, 'exit');
-        client.send({ method: 'exit', params: null });
-        assert.deepEqual(await stopped, [0, null]);
-        assert.equal(fs.readFileSync(file, 'utf8'), text);
-        assert.equal(client.received.filter(scoped).length, 2);
-        for (const m of client.received.slice(offset).filter(published)) assert.deepEqual(m.params.diagnostics, saved);
-    });
+    }
 }
 
 test('a scoped clangd opt-out survives an earlier alias reply during refresh', { timeout: 12000 }, async t => {

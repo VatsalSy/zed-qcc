@@ -502,7 +502,7 @@ async function validateTextDocument(document, trigger, refresh) {
             // Reuse only hints already confirmed on type for this document.
             // A failed lookup cannot initiate a new check of a draft.
             localDiagnostics.set(uri, { order, generation, settings, version: prior.version, location: checkedLocation,
-                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.checkedSave });
+                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.version === current?.version });
             publishDiagnostics(uri, settings, false);
             return;
         } else if (current?.text != null) {

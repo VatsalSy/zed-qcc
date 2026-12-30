@@ -697,7 +697,7 @@ index 8d9b380b01690c53d92c82a2b08e62b07ddaa1c9..5e9e500c61058e64a39fa6196bfb923d
          return { path: configPath, config: resolved };
      }
 diff --git a/lsp/server.js b/lsp/server.js
-index 86541d9b010c16c1285bc4d56b1d4709e25092f9..280dd17ef1978deb62673ad5000251cd5ff95917 100644
+index 86541d9b010c16c1285bc4d56b1d4709e25092f9..396803cbb5614417ab4732e29d6bd6eb7d08cb45 100644
 --- a/lsp/server.js
 +++ b/lsp/server.js
 @@ -52,6 +52,9 @@ const clangdClient_1 = require("./clangdClient");
@@ -1208,7 +1208,7 @@ index 86541d9b010c16c1285bc4d56b1d4709e25092f9..280dd17ef1978deb62673ad5000251cd
 +            // Reuse only hints already confirmed on type for this document.
 +            // A failed lookup cannot initiate a new check of a draft.
 +            localDiagnostics.set(uri, { order, generation, settings, version: prior.version, location: checkedLocation,
-+                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.checkedSave });
++                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.version === current?.version });
 +            publishDiagnostics(uri, settings, false);
 +            return;
 +        } else if (current?.text != null) {
