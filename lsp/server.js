@@ -63,7 +63,9 @@ const symbolIndex = new symbols_1.SymbolIndex();
 // Settings
 let globalSettings = diagnostics_1.defaultSettings;
 // Keep the raw client preferences separate from paths resolved for a specific root.
-let clientSettings = {};
+// A client that advertises configuration must answer successfully
+// before any native tool can start. An empty successful reply is valid.
+let clientSettings;
 let globalSettingsReady = Promise.resolve();
 const documentSettings = new Map();
 // Workspace info
@@ -294,7 +296,17 @@ function getDocumentSettings(resource, onSave = false) {
         documentSettings.delete(resource);
         return false;
     };
+    const unavailable = () => {
+        if (!current()) return null;
+        // Keep lightweight diagnostics on failure. An explicit save or
+        // settings refresh can retry once without a background retry loop.
+        entry.failed = true;
+        entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
+        applyScopedPreference(resource, { enabled: false }, location);
+        return entry.settings;
+    };
     entry.result = Promise.all([globalSettingsReady, scoped]).then(([, config]) => {
+        if (!clientPreferencesReady()) return unavailable();
         if (!current()) return null;
         const project = applyProjectConfig(diagnostics_1.defaultSettings, location?.directory);
         // Project headers take precedence. An explicit scoped include list
@@ -307,31 +319,44 @@ function getDocumentSettings(resource, onSave = false) {
         entry.settings = resolveQccIncludePaths(merged, base);
         applyScopedPreference(resource, config?.clangd, location);
         return entry.settings;
-    }, () => {
-        if (!current()) return null;
-        // Keep lightweight diagnostics on failure. An explicit save or
-        // settings refresh can retry once without a background retry loop.
-        entry.failed = true;
-        entry.settings = mergeSettings(globalSettings, { enableDiagnostics: false, clangd: { enabled: false } });
-        applyScopedPreference(resource, { enabled: false }, location);
-        return entry.settings;
-    });
+    }, unavailable);
     documentSettings.set(resource, entry);
     return entry.result;
 }
+// The preference follows the decoded editor path across closes. Keep
+// setting requests, physical admission and version ownership separate.
+function preferenceKey(uri) {
+    return localFilePath(uri) ?? uri;
+}
+
 function applyScopedPreference(uri, preference, location) {
     const document = documents.get(uri);
     if (!document) return;
-    if (preference?.enabled === false || preference?.mode === 'disabled') {
-        scopedOptOuts.add(uri);
-        // A clangd preference does not invalidate a completed qcc check.
-        if (clangdDocuments.has(uri) || restartReports.has(uri)) forwardDidClose(document);
-    } else if (scopedOptOuts.has(uri)) {
+    const key = preferenceKey(uri);
+    const entry = documentSettings.get(uri);
+    entry.veto = preference?.enabled === false || preference?.mode === 'disabled';
+    if (entry.veto) {
+        scopedOptOuts.add(key);
+        for (const doc of documents.all()) {
+            if (preferenceKey(doc.uri) === key && (clangdDocuments.has(doc.uri) || restartReports.has(doc.uri))) {
+                forwardDidClose(doc);
+            }
+        }
+    } else if (scopedOptOuts.has(key)) {
+        // A refresh clears the settings cache. One alias cannot release a
+        // veto while another open alias still awaits a current reply.
+        const aliases = documents.all().filter(doc => preferenceKey(doc.uri) === key);
+        if (aliases.some(doc => {
+            const other = documentSettings.get(doc.uri);
+            return other?.veto !== false || !sameScope(other.location, location);
+        })) return;
         // A wholly external header affects workspace search but never
         // enters the native client. A missing project file must still wait.
         if (!location && !toolPolicy.externalLocation(uri, nativeRoots())) return;
-        scopedOptOuts.delete(uri);
-        if (location) forwardDocument(document, 'refresh');
+        scopedOptOuts.delete(key);
+        if (location) {
+            for (const doc of aliases) forwardDocument(doc, 'refresh');
+        }
     }
 }
 
@@ -399,24 +424,36 @@ documents.onDidClose(event => {
  * Document saved - run full diagnostics
  */
 documents.onDidSave(async (event) => {
-    rememberSaved(event.document);
+    rememberSaved(event.document, workspaceGeneration);
     forwardDocument(event.document, 'save');
     void validateTextDocument(event.document, 'save');
 });
+
+// Quick hints can also belong to a purely local buffer with no native path.
+function liveHint(check, document) {
+    return check?.live && !check.retargeted && check.version === document.version;
+}
+
 async function refreshWorkspace(generation) {
     const stopping = stopClangd(true);
     const roots = selectedClangdRoots();
-    for (const { uri } of documents.all()) {
+    for (const document of documents.all()) {
+        const { uri } = document;
         // Clear withdrawn files immediately. An unchanged sibling keeps its
         // last view until its replacement reports for the saved revision.
         const previous = restartReports.get(uri);
         const retained = sameLocation(previous?.location, clangdLocation(uri, roots));
-        if (retained) previous.saved = null;
-        else restartReports.delete(uri);
+        if (retained) {
+            // Keep the confirmed display but request fresh diagnostics from
+            // the new native client, even if the saved revision is unchanged.
+            keepSavedView(previous, previous.location, document);
+            previous.saved = null;
+        } else restartReports.delete(uri);
         const local = localDiagnostics.get(uri);
-        const sameProject = sameLocation(local?.location, toolPolicy.documentLocation(uri, nativeRoots()));
+        const sameProject = local && sameScope(local.location, toolPolicy.documentLocation(uri, nativeRoots()));
         if (!sameProject) localDiagnostics.delete(uri);
-        if (!retained && (!sameProject || previous || !local.compiler.length)) {
+        const keepLocal = sameProject && (local.compiler.length || liveHint(local, document));
+        if (!retained && (previous || !keepLocal)) {
             connection.sendDiagnostics({ uri, diagnostics: [] });
         }
     }
@@ -452,6 +489,7 @@ async function validateTextDocument(document, trigger, refresh) {
     // A lookup may have revoked or superseded our original snapshot.
     // This read must not close a restored native document.
     const current = savedDocuments.get(document);
+    const prior = localDiagnostics.get(uri);
     if (refresh) {
         if (!scope.failed) {
             // An on-type edit already schedules a check for its own revision.
@@ -460,10 +498,22 @@ async function validateTextDocument(document, trigger, refresh) {
             // checking a preceding, confirmed save.
             version = document.version;
             text = document.getText();
-        } else if (current?.text != null && current !== saved) {
-            // A failed preference reply cannot select an intervening draft.
+        } else if (liveHint(prior, document) && sameScope(prior.location, checkedLocation)) {
+            // Reuse only hints already confirmed on type for this document.
+            // A failed lookup cannot initiate a new check of a draft.
+            localDiagnostics.set(uri, { order, generation, settings, version: prior.version, location: checkedLocation,
+                quick: prior.quick, compiler: [], live: true, fallback: true, checkedSave: prior.checkedSave });
+            publishDiagnostics(uri, settings, false);
+            return;
+        } else if (current?.text != null) {
+            // A draft can predate the refresh as well as arrive during it.
             version = current.version;
             text = current.text;
+        } else if (version !== savedVersions.get(document)) {
+            // No eligible saved text remains for a local hint.
+            localDiagnostics.delete(uri);
+            publishDiagnostics(uri, settings, false);
+            return;
         }
         saved = current;
     }
@@ -472,12 +522,12 @@ async function validateTextDocument(document, trigger, refresh) {
     const superseded = savedVersions.get(document) !== version;
     if (trigger === 'open' && !refresh && !current && superseded) return;
     if (trigger === 'save') {
+        if (current && current === saved) delete current.pendingSaveGeneration;
         if (!settings.diagnosticsOnSave || superseded) return;
         // A refresh selects its own live hints if the file disappears.
         // A waiting save cannot override them after losing its binding.
         if (current !== saved && (current || savedDuringRefresh)) return;
     }
-    const prior = localDiagnostics.get(uri);
     const matches = check => check?.generation === generation && check.version === version && !check.retargeted &&
         (!checkedLocation || sameLocation(check.location, checkedLocation));
     if (trigger === 'change' && (scope.failed || !settings.diagnosticsOnType)) {
@@ -516,6 +566,17 @@ async function validateTextDocument(document, trigger, refresh) {
     if (live && trigger !== 'change' && pending?.live && pending.version === version &&
         pending.settings === settings && sameLocation(pending.location, checkedLocation)) return;
     const compilerText = live ? text : savedText;
+    // A new generation must use fresh settings for any outstanding save.
+    // A current live check covers the save too unless the editor has moved on.
+    if (saved === current && current?.pendingSaveGeneration !== undefined &&
+        current.pendingSaveGeneration !== generation) {
+        delete current.pendingSaveGeneration;
+        if (settings.diagnosticsOnSave && live && savedText !== null && current.version !== version &&
+            toolPolicy.matchesDisk(checkedLocation, savedText)) {
+            // Check the requested save once. Only the newer edit may publish.
+            void compilerDiagnostics(uri, savedText, settings);
+        }
+    }
     // A repeated save can lose its file while waiting for preferences.
     // Hints alone must not replace a matching saved check or cancel it.
     if (trigger === 'save' && (compilerText === null || !checkedLocation)) {
@@ -583,8 +644,11 @@ function folderKey(folder) {
 function nativeRoots() {
     return Array.from(new Set(workspaceFolders.map(folder => folder.uri)));
 }
+function clientPreferencesReady() {
+    return !hasConfigurationCapability || clientSettings !== undefined;
+}
 function nativeToolsAllowed() {
-    return toolPolicy.allowsWorkspace(nativeRoots());
+    return clientPreferencesReady() && toolPolicy.allowsWorkspace(nativeRoots());
 }
 // Only fixed messages enter this set. Never echo client values or project paths.
 const policyNotices = new Set();
@@ -702,6 +766,10 @@ async function refreshBasiliskDocumentation() {
     }
 }
 async function checkQccAndLog(settings) {
+    if (!clientPreferencesReady()) {
+        explainOnce('Client preferences unavailable. Using local features until settings refresh.');
+        return false;
+    }
     if (!nativeToolsAllowed()) {
         let reason = 'A workspace folder is unapproved or unavailable.';
         if (!process.env.BASILISK_QCC_TRUSTED_ROOTS) reason = 'No trusted roots configured.';
@@ -764,7 +832,7 @@ function sameLocation(left, right) {
 // Directory links follow the physical project. For a file link, both
 // physical projects must be selected and each directory must allow forwarding.
 function clangdLocation(uri, roots = clangdRoots) {
-    if (scopedOptOuts.has(uri)) return null;
+    if (scopedOptOuts.has(preferenceKey(uri))) return null;
     const location = toolPolicy.documentLocation(uri, nativeRoots());
     if (!location) return null;
     const selected = new Set(roots.values());
@@ -943,7 +1011,7 @@ function coversWorkspace(external) {
     // A system header opened outside the project need not be sent to
     // clangd. An unsaved or excluded project buffer needs the local index.
     for (const doc of documents.all()) {
-        if (scopedOptOuts.has(doc.uri)) return false;
+        if (scopedOptOuts.has(preferenceKey(doc.uri))) return false;
         if (syncedWithClangd(doc)) continue;
         const location = toolPolicy.externalLocation(doc.uri, roots);
         if (!location) return false;
@@ -972,20 +1040,24 @@ async function collectLocalDiagnostics(uri, text, compilerText, settings) {
     // The caller already filtered edits and saves. Opening or refreshing a
     // file must recheck the selected input under either diagnostic mode.
     const quick = (0, diagnostics_1.quickValidate)(text);
+    return { quick, compiler: await compilerDiagnostics(uri, compilerText, settings) };
+}
+
+async function compilerDiagnostics(uri, compilerText, settings) {
     const workspaceRoot = toolPolicy.rootForDocument(uri, nativeRoots());
-    const runQcc = compilerText !== null && toolPolicy.qccPath && workspaceRoot &&
+    const runQcc = clientPreferencesReady() && compilerText !== null && toolPolicy.qccPath && workspaceRoot &&
         settings.enableDiagnostics && (settings.diagnosticsOnType || settings.diagnosticsOnSave);
     if (runQcc) {
         try {
-            const compiler = await (0, diagnostics_1.runDiagnostics)(uri, compilerText, { ...mergeSettings(settings), workspaceRoot }, connection.console);
-            return { quick, compiler };
+            return await (0, diagnostics_1.runDiagnostics)(uri, compilerText,
+                { ...mergeSettings(settings), workspaceRoot }, connection.console);
         }
         catch (error) {
             const message = error?.message || String(error);
             connection.console.warn(`qcc diagnostics failed: ${message}`);
         }
     }
-    return { quick, compiler: [] };
+    return [];
 }
 function diagnosticsFor(document) {
     const { uri } = document;
@@ -1011,11 +1083,15 @@ function nativeReport(uri, settings) {
     if (!settings.diagnosticsOnSave) return null;
     // A restart can coincide with enabling a previously hidden save-only
     // view. Use the matching report even if it was never shown before.
-    const saved = savedDocuments.get(documents.get(uri));
-    if (saved?.text != null && view.saved?.version === saved.version &&
-        sameFile(saved.location, prior.location)) view.savedView = view.saved;
+    keepSavedView(view, prior.location, documents.get(uri));
     view.visible = view.savedView;
     return view.savedView;
+}
+
+function keepSavedView(view, location, document) {
+    const saved = savedDocuments.get(document);
+    if (saved?.text != null && view.saved?.version === saved.version &&
+        sameFile(saved.location, location)) view.savedView = view.saved;
 }
 
 function currentBuffer(checked, document) {
@@ -1116,11 +1192,11 @@ function dedupeDiagnostics(diagnostics) {
 }
 // A workspace restart clears reports. It must not turn unsaved edits into
 // the initial saved text. Never replay a snapshot at a different location.
-function rememberSaved(document) {
+function rememberSaved(document, pendingSaveGeneration) {
     const { uri, version } = document;
     const location = toolPolicy.savedLocation(uri);
     savedVersions.set(document, version);
-    savedDocuments.set(document, { version, location, text: location ? document.getText() : null });
+    savedDocuments.set(document, { version, location, text: location ? document.getText() : null, pendingSaveGeneration });
 }
 
 // A lookup can be the only observation of a broken link or a missing
@@ -1128,7 +1204,10 @@ function rememberSaved(document) {
 // but its saved text must never be staged or replayed at a later target.
 function observeFile(uri, location) {
     const saved = savedDocuments.get(documents.get(uri));
-    if (saved?.location && !sameFile(saved.location, location)) saved.text = null;
+    if (saved?.location && !sameFile(saved.location, location)) {
+        saved.text = null;
+        delete saved.pendingSaveGeneration;
+    }
     // An out-of-project link and a missing file both have no admitted
     // location. Distinguish a temporary loss from an observed change of target.
     for (const check of [localDiagnostics.get(uri), pendingDiagnostics.get(uri)]) {
@@ -1430,7 +1509,7 @@ async function requestClangd(method, params, external) {
     // Undefined means no native answer. A successful null or empty list
     // can instead mean that clangd found no matching location.
     if (!clangdReady() || (uri && !document)) return undefined;
-    const waitingForScope = scopedOptOuts.has(uri);
+    const waitingForScope = scopedOptOuts.has(preferenceKey(uri));
     if (uri && !waitingForScope && !clangdDocuments.has(uri)) return undefined;
     let sent = uri && clangdDocuments.get(uri);
     const requestedLocation = uri && toolPolicy.documentLocation(uri, nativeRoots());
